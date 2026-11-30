@@ -26,7 +26,9 @@ enum Msg {
     Loaded(Result<Loaded, String>),
     /// Result of a colour job: the gamut plan and/or a new display picture (dropped when superseded).
     Color { seq: u64, plan: Option<Plan>, disp: Option<(Arc<Display>, bool)> },
-    Printed(Result<(i32, f64), String>),
+    Printed(Result<(i32, f64), String>, String),
+    /// Live wording for the submitted job (id, text).
+    JobStatus(i32, String),
     ProfileAdded(Result<PathBuf, String>),
 }
 
@@ -356,8 +358,8 @@ impl App {
     }
 
     fn avail(&self) -> Vec<(Size, usize)> {
-        match self.sheet_input() {
-            Some(i) => sheet::available(i.sheet, i.margins, i.img),
+        match self.papers() {
+            Some(p) => sheet::available_in(&p, self.dims().unwrap_or((2, 3))),
             None => vec![(Size::Original, 1), (Size::Full, 1), (Size::Square, 1)],
         }
     }
@@ -443,15 +445,31 @@ impl App {
                     Err(e) if e.is_empty() => {}
                     Err(e) => self.status = e,
                 },
-                Msg::Printed(r) => {
+                Msg::Printed(r, uri) => {
                     self.busy = None;
                     self.status = match r {
-                        Ok((id, secs)) => format!("Sent to the printer (job {id}); prepared in {secs:.1} s"),
+                        Ok((id, secs)) => {
+                            self.watch_job(ctx, id, uri);
+                            format!("Waiting for the printer… (job {id}; prepared in {secs:.1} s)")
+                        }
                         Err(e) => format!("Print failed: {e}"),
                     };
                 }
+                Msg::JobStatus(id, text) => self.status = format!("{text} (job {id})"),
             }
         }
+    }
+
+    /// Follow a submitted job in the background and show what the printer really says.
+    fn watch_job(&self, ctx: &egui::Context, id: i32, uri: String) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let report = |m: String| {
+                let _ = tx.send(Msg::JobStatus(id, m));
+                ctx.request_repaint();
+            };
+            cups::watch_job(|| cups::job_info(&uri, id), report, std::time::Duration::from_secs(2), 600);
+        });
     }
 
     fn caps_ref(&self) -> Option<&Caps> {
@@ -476,14 +494,26 @@ impl App {
         self.dims().is_some_and(|d| d.0 > d.1)
     }
 
-    /// The sheet as it will come out: turned to suit the photo; borderless whenever the printer offers it.
-    fn sheet_input(&self) -> Option<sheet::Input> {
+    /// The paper laid out each way: first turned to suit the photo, then the other way.
+    fn papers(&self) -> Option<Vec<sheet::Paper>> {
         let m = self.media()?;
         let mm = |v: i32| v as f64 / 100.0;
+        let one = |land: bool| -> sheet::Paper {
+            let sheet = if land { (mm(m.h), mm(m.w)) } else { (mm(m.w), mm(m.h)) };
+            let mg = if m.borderless { Margins::default() } else { layout::page_margins(Margins { l: mm(m.margins[0]), r: mm(m.margins[1]), t: mm(m.margins[2]), b: mm(m.margins[3]) }, land) };
+            (sheet, [mg.l, mg.r, mg.t, mg.b])
+        };
         let land = self.landscape();
-        let sheet = if land { (mm(m.h), mm(m.w)) } else { (mm(m.w), mm(m.h)) };
-        let mg = if m.borderless { Margins::default() } else { layout::page_margins(Margins { l: mm(m.margins[0]), r: mm(m.margins[1]), t: mm(m.margins[2]), b: mm(m.margins[3]) }, land) };
-        Some(sheet::Input { sheet, margins: [mg.l, mg.r, mg.t, mg.b], border: self.border, size: self.size, img: self.dims().unwrap_or((2, 3)), count: self.per_sheet, marks: self.marks })
+        Some(vec![one(land), one(!land)])
+    }
+
+    /// The sheet as it will come out: turned to suit the photo (a fixed print size picks the way that holds more prints);
+    /// borderless whenever the printer offers it.
+    fn sheet_input(&self) -> Option<sheet::Input> {
+        let papers = self.papers()?;
+        let img = self.dims().unwrap_or((2, 3));
+        let p = papers[sheet::pick_paper(&papers, self.size, img)];
+        Some(sheet::Input { sheet: p.0, margins: p.1, border: self.border, size: self.size, img, count: self.per_sheet, marks: self.marks })
     }
 
     fn plan_sheet(&self) -> Option<sheet::Sheet> {
@@ -508,7 +538,7 @@ impl App {
             self.status = "This printer accepts none of PWG raster, URF or JPEG.".into();
             return;
         };
-        let (icc, intent, borderless, copies, dpi, landscape) = (self.printer_icc.as_ref().map(|(_, d)| d.clone()), self.intent(), media.borderless, self.copies, self.dpi() as u32, self.landscape());
+        let (icc, intent, borderless, copies, dpi, landscape) = (self.printer_icc.as_ref().map(|(_, d)| d.clone()), self.intent(), media.borderless, self.copies, self.dpi() as u32, self.plan_sheet().is_some_and(|s| s.sheet.0 > s.sheet.1));
         let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
         self.busy = Some("Preparing print…".into());
         let rot = self.rot;
@@ -534,7 +564,7 @@ impl App {
                     cups::print(cups::Job { printer_uri: &pr.uri, caps: &caps, media: &media, borderless, copies, dpi, format, data, name: &name }).map(|id| (id, secs))
                 });
             t.done();
-            let _ = tx.send(Msg::Printed(r));
+            let _ = tx.send(Msg::Printed(r, pr.uri.clone()));
             ctx.request_repaint();
         });
     }
@@ -647,11 +677,12 @@ impl App {
         ui.label(RichText::new("Print size").strong());
         self.fix_size();
         let avail = self.avail();
-        let cur = avail.iter().find(|a| a.0 == self.size).map(|a| sheet::label(a.0, a.1)).unwrap_or_default();
+        let land = self.landscape();
+        let cur = avail.iter().find(|a| a.0 == self.size).map(|a| sheet::label(a.0, a.1, land)).unwrap_or_default();
         let before = self.size;
         egui::ComboBox::from_id_salt("size").width(SIDEBAR - 24.0).selected_text(cur).show_ui(ui, |ui| {
             for (s, n) in &avail {
-                ui.selectable_value(&mut self.size, *s, sheet::label(*s, *n));
+                ui.selectable_value(&mut self.size, *s, sheet::label(*s, *n, land));
             }
         });
         if self.size != before {

@@ -139,13 +139,17 @@ fn grid_for(area: &Rect, cw: f64, ch: f64) -> (usize, usize) {
     ((area.w / cw + 1e-9).floor() as usize, (area.h / ch + 1e-9).floor() as usize)
 }
 
-/// Best grid for a standard size: (cols, rows, cell width, cell height), over both orientations of the cell.
+/// Cell (width, height) in mm for a standard size: it takes the photo's orientation (square photos keep the size as listed).
+pub fn cell_for(std_w_in: f64, std_h_in: f64, img: (usize, usize)) -> (f64, f64) {
+    let (a, b) = (std_w_in * 25.4, std_h_in * 25.4);
+    if img.0 > img.1 { (b, a) } else { (a, b) }
+}
+
+/// Grid for a standard size, cells in the photo's orientation: (cols, rows, cell width, cell height).
 fn best_grid(area: &Rect, w: f64, h: f64, photo_landscape: bool) -> Option<(usize, usize, f64, f64)> {
-    let opts = [(w, h), (h, w)].map(|(cw, ch)| {
-        let (c, r) = grid_for(area, cw, ch);
-        (c * r, c, r, cw, ch, (cw > ch) == photo_landscape)
-    });
-    opts.into_iter().filter(|o| o.0 > 0).max_by(|a, b| (a.0, a.5).cmp(&(b.0, b.5)).then(a.3.total_cmp(&b.3))).map(|o| (o.1, o.2, o.3, o.4))
+    let (cw, ch) = if photo_landscape { (h, w) } else { (w, h) };
+    let (c, r) = grid_for(area, cw, ch);
+    (c * r > 0).then_some((c, r, cw, ch))
 }
 
 fn inset(r: Rect, d: f64) -> Rect {
@@ -162,29 +166,62 @@ fn is_redundant(area: &Rect, cw: f64, ch: f64, n: usize) -> bool {
     n == 1 && cw >= area.w * 0.96 && ch >= area.h * 0.96
 }
 
-/// Standard sizes that fit this sheet, with how many fit; sizes that merely equal "Full page" are left out.
-pub fn available(sheet: (f64, f64), margins: [f64; 4], img: (usize, usize)) -> Vec<(Size, usize)> {
-    let i = Input { sheet, margins, border: Border::None, size: Size::Full, img, count: None, marks: None };
+/// One way to lay the paper: the sheet size and its unprintable margins (l, r, t, b) in mm.
+pub type Paper = ((f64, f64), [f64; 4]);
+
+fn std_fit(p: &Paper, idx: usize, img: (usize, usize)) -> Option<usize> {
+    let i = Input { sheet: p.0, margins: p.1, border: Border::None, size: Size::Full, img, count: None, marks: None };
     let area = printable(&i);
-    let land = img.0 > img.1;
+    let (c, r, cw, ch) = best_grid(&area, STD[idx].1 * 25.4, STD[idx].2 * 25.4, img.0 > img.1)?;
+    (!is_redundant(&area, cw, ch, c * r)).then_some(c * r)
+}
+
+/// Which way to lay the paper for a size: `papers[0]` is the one turned to suit the photo. A fixed size uses whichever
+/// way holds more prints (ties go to the first), since its cells follow the photo either way.
+pub fn pick_paper(papers: &[Paper], size: Size, img: (usize, usize)) -> usize {
+    let Size::Std(idx) = size else { return 0 };
+    let mut best = (0, 0);
+    for (k, p) in papers.iter().enumerate() {
+        let n = std_fit(p, idx, img).unwrap_or(0);
+        if n > best.1 {
+            best = (k, n);
+        }
+    }
+    best.0
+}
+
+/// Standard sizes that fit this paper (laid out either way in `papers`), with how many fit; sizes that merely equal
+/// "Full page" and sizes with no whole print in the photo's orientation are left out.
+pub fn available_in(papers: &[Paper], img: (usize, usize)) -> Vec<(Size, usize)> {
     let mut v = vec![(Size::Original, 1), (Size::Full, 1), (Size::Square, 1)];
-    for (idx, s) in STD.iter().enumerate() {
-        if let Some((c, r, cw, ch)) = best_grid(&area, s.1 * 25.4, s.2 * 25.4, land) {
-            let n = c * r;
-            if !is_redundant(&area, cw, ch, n) {
-                v.push((Size::Std(idx), n));
-            }
+    for idx in 0..STD.len() {
+        if let Some(n) = papers.iter().filter_map(|p| std_fit(p, idx, img)).max() {
+            v.push((Size::Std(idx), n));
         }
     }
     v
 }
 
-pub fn label(s: Size, n: usize) -> String {
+pub fn available(sheet: (f64, f64), margins: [f64; 4], img: (usize, usize)) -> Vec<(Size, usize)> {
+    available_in(&[(sheet, margins)], img)
+}
+
+/// Menu text; a fixed size is written in the photo's orientation ("3 × 2 in" for a landscape photo).
+pub fn label(s: Size, n: usize, landscape: bool) -> String {
     let base = match s {
         Size::Original => "Original shape".to_string(),
         Size::Full => "Full page".into(),
         Size::Square => "Square".into(),
-        Size::Std(i) => STD[i].3.to_string(),
+        Size::Std(i) => {
+            let l = STD[i].3;
+            match (landscape, l.split_once(" × ")) {
+                (true, Some((a, rest))) => {
+                    let (b, tail) = rest.split_once(" in").unwrap_or((rest, ""));
+                    format!("{b} × {a} in{tail}")
+                }
+                _ => l.to_string(),
+            }
+        }
     };
     if n > 1 { format!("{base} · {n} per sheet") } else { base }
 }
@@ -329,7 +366,10 @@ mod tests {
         Input { sheet, margins: [0.0; 4], border: Border::None, size, img, count: None, marks: None }
     }
     fn n_of(s: Size, sheet: (f64, f64), img: (usize, usize)) -> Option<usize> {
-        available(sheet, [0.0; 4], img).into_iter().find(|a| a.0 == s).map(|a| a.1)
+        // as the app does: the paper turned both ways, the photo's way first
+        let turned = (sheet.1, sheet.0);
+        let papers: [Paper; 2] = if img.0 > img.1 { [(turned, [0.0; 4]), (sheet, [0.0; 4])] } else { [(sheet, [0.0; 4]), (turned, [0.0; 4])] };
+        available_in(&papers, img).into_iter().find(|a| a.0 == s).map(|a| a.1)
     }
     fn idx(k: &str) -> Size {
         Size::from_key(k).unwrap()
@@ -338,7 +378,7 @@ mod tests {
     #[test]
     fn nup_on_selphy_postcard() {
         for img in [(3000, 2000), (2000, 3000)] {
-            let sheet = if img.0 > img.1 { (148.0, 100.0) } else { (100.0, 148.0) };
+            let sheet = (100.0, 148.0);
             assert_eq!(n_of(idx("2.5x3.5"), sheet, img), Some(2), "wallet {img:?}");
             assert_eq!(n_of(idx("2x3"), sheet, img), Some(2), "2x3 {img:?}");
             assert_eq!(n_of(idx("3.5x5"), sheet, img), Some(1));
@@ -348,10 +388,53 @@ mod tests {
     }
 
     #[test]
+    fn cells_follow_the_photo_orientation() {
+        let sheet = (100.0, 148.0);
+        for (key, w, h) in [("2.5x3.5", 2.5, 3.5), ("2x3", 2.0, 3.0), ("3.5x5", 3.5, 5.0)] {
+            for img in [(3000, 2000), (2000, 3000), (2000, 2000)] {
+                let land = img.0 > img.1;
+                let s = plan(&input(sheet, idx(key), img));
+                if s.size == Size::Full {
+                    assert!(land && key == "3.5x5", "{key} {img:?} fell back");
+                    continue;
+                }
+                let (ew, eh) = if land { (h * 25.4, w * 25.4) } else { (w * 25.4, h * 25.4) };
+                for c in &s.cells {
+                    assert!((c.w - ew).abs() < 1e-9 && (c.h - eh).abs() < 1e-9, "{key} {img:?}: {}x{}", c.w, c.h);
+                }
+            }
+        }
+        assert_eq!(plan(&input(sheet, idx("2x3"), (3000, 2000))).cells.len(), 2);
+        assert_eq!(label(idx("2x3"), 2, true), "3 × 2 in · 2 per sheet");
+        assert_eq!(label(idx("2x3"), 2, false), "2 × 3 in · 2 per sheet");
+        assert_eq!(label(idx("2.5x3.5"), 2, true), "3.5 × 2.5 in (wallet) · 2 per sheet");
+        assert_eq!(label(idx("3.5x5"), 1, true), "5 × 3.5 in");
+        assert_eq!(label(Size::Full, 1, true), "Full page");
+    }
+
+    #[test]
+    fn rotating_flips_the_cells_and_a_size_that_fits_only_turned_picks_the_turned_sheet() {
+        // portrait photo then the same photo rotated 90 degrees (dims swap): cells flip with it
+        let portrait = plan(&input((100.0, 148.0), idx("2x3"), (2000, 3000)));
+        let rotated = plan(&input((100.0, 148.0), idx("2x3"), (3000, 2000)));
+        assert!(portrait.cells[0].h > portrait.cells[0].w && rotated.cells[0].w > rotated.cells[0].h);
+        // 3.5 x 5 on a landscape photo: not on the portrait 100 x 148 sheet, but on the sheet turned
+        let papers: [Paper; 2] = [((148.0, 100.0), [0.0; 4]), ((100.0, 148.0), [0.0; 4])];
+        let img = (3000, 2000);
+        assert_eq!(pick_paper(&papers, idx("3.5x5"), img), 0);
+        assert!(available_in(&papers, img).contains(&(idx("3.5x5"), 1)));
+        // 2 x 3 on a landscape photo: two fit on the portrait sheet, only one on the turned one
+        assert_eq!(pick_paper(&papers, idx("2x3"), img), 1);
+        assert!(available_in(&papers, img).contains(&(idx("2x3"), 2)));
+        // Full page follows the photo
+        assert_eq!(pick_paper(&papers, Size::Full, img), 0);
+    }
+
+    #[test]
     fn every_listed_size_prints_at_exactly_its_nominal_mm() {
         let mm = |v: f64| v * 25.4;
         for (key, w, h, _) in STD.iter().map(|s| (s.0, s.1, s.2, s.3)) {
-            for (sheet, img) in [((100.0, 148.0), (2000, 3000)), ((148.0, 100.0), (3000, 2000)), ((210.0, 297.0), (2000, 3000)), ((215.9, 279.4), (2000, 3000))] {
+            for (sheet, img) in [((100.0, 148.0), (2000, 3000)), ((100.0, 148.0), (3000, 2000)), ((148.0, 100.0), (3000, 2000)), ((210.0, 297.0), (2000, 3000)), ((215.9, 279.4), (2000, 3000))] {
                 let s = plan(&input(sheet, idx(key), img));
                 if s.size == Size::Full {
                     continue; // does not fit: falls back to the full page
@@ -362,17 +445,17 @@ mod tests {
                 }
             }
         }
-        let s = plan(&input((100.0, 148.0), idx("2x3"), (2000, 3000)));
+        let s = plan(&input((100.0, 148.0), idx("2x3"), (3000, 2000)));
         assert_eq!(s.cells.len(), 2);
         assert!((s.cells[0].w - 76.2).abs() < 1e-9 && (s.cells[0].h - 50.8).abs() < 1e-9, "{:?}", s.cells[0]);
-        let s = plan(&input((100.0, 148.0), idx("2.5x3.5"), (2000, 3000)));
+        let s = plan(&input((100.0, 148.0), idx("2.5x3.5"), (3000, 2000)));
         assert_eq!(s.cells.len(), 2);
         assert!((s.cells[0].w - 88.9).abs() < 1e-9 && (s.cells[0].h - 63.5).abs() < 1e-9);
     }
 
     #[test]
     fn count_can_be_lowered_and_stays_centered() {
-        let mut i = input((100.0, 148.0), idx("2x3"), (2000, 3000));
+        let mut i = input((100.0, 148.0), idx("2x3"), (3000, 2000));
         i.count = Some(1);
         let s = plan(&i);
         assert_eq!(s.cells.len(), 1);
@@ -453,8 +536,7 @@ mod tests {
 
     #[test]
     fn compose_copies_cells_and_draws_marks() {
-        let mut i = input((100.0, 148.0), idx("2.5x3.5"), (3000, 2000));
-        i.sheet = (148.0, 100.0);
+        let i = input((100.0, 148.0), idx("2.5x3.5"), (3000, 2000));
         let s = plan(&i);
         let px = to_px(&s, 300.0, (3000, 2000), Crop::default());
         let (pw, ph) = px.layout.page_px;

@@ -236,6 +236,31 @@ fn media_and_borderless_come_from_recorded_ipp_attributes() {
     assert_eq!(cups::pick_format(&c), Some("image/pwg-raster"));
 }
 
+fn caps_from(bytes: &[u8]) -> cups::Caps {
+    use ipp::parser::IppParser;
+    use ipp::reader::IppReader;
+    let resp = IppParser::new(IppReader::new(Cursor::new(bytes.to_vec()))).parse().unwrap();
+    cups::parse_caps(resp.attributes())
+}
+
+/// The real answer of the owner's CUPS queue (media-col-database sizes carry no names); the same `parse_caps` the Paper dropdown uses.
+#[test]
+fn cups_queue_paper_dropdown_names() {
+    let c = caps_from(include_bytes!("../tests/fixtures/selphy-cups-queue.ipp"));
+    let labels: Vec<&str> = c.media.iter().map(|m| m.label.as_str()).collect();
+    assert_eq!(labels, ["Credit-card size", "3.5 × 4.7 in", "4 × 6 in"], "{:?}", c.media);
+    assert!(c.media.iter().all(|m| m.name.contains("_x") || m.name.starts_with("om_") || m.name.starts_with("jpn_")), "{:?}", c.media.iter().map(|m| &m.name).collect::<Vec<_>>());
+    assert!(c.media.iter().all(|m| !m.label.contains("postcard") && !m.label.contains(" mm")));
+}
+
+/// Same sizes with no names anywhere (only dimensions) still get the same words.
+#[test]
+fn nameless_sizes_get_names_by_dimension() {
+    for (w, h, want) in [(5400, 8600, "Credit-card size"), (8900, 11900, "3.5 × 4.7 in"), (10000, 14800, "4 × 6 in"), (21000, 29700, "A4"), (21590, 27940, "Letter")] {
+        assert_eq!(crate::paper::label(&format!("custom_{w}x{h}"), w, h), want);
+    }
+}
+
 #[test]
 fn media_names_fall_back_when_no_media_col_database() {
     assert_eq!(cups::parse_caps(&ipp::attribute::IppAttributes::new()).media.len(), 0);
@@ -246,7 +271,7 @@ fn media_names_fall_back_when_no_media_col_database() {
 #[ignore]
 fn record_fixture() {
     let resp = cups::fetch_attributes(&std::env::var("PRINTCRAFT_RECORD_URI").unwrap()).unwrap();
-    std::fs::write("tests/fixtures/selphy.ipp", resp.to_bytes()).unwrap();
+    std::fs::write(std::env::var("PRINTCRAFT_RECORD_OUT").unwrap_or("tests/fixtures/selphy.ipp".into()), resp.to_bytes()).unwrap();
 }
 
 // ------------------------------------------------------------ end to end
@@ -335,6 +360,13 @@ fn end_to_end_print_to_ippeveprinter() {
     let doc = job::make_document(&page, 1800, 1200, true, dpi, &media, format).unwrap();
     let id = cups::print(cups::Job { printer_uri: &uri, caps: &caps, media: &media, borderless: true, copies: 1, dpi, format, data: doc, name: "e2e" }).unwrap();
     eprintln!("E2E job id {id}, format {format}");
+    // The job is filed under the login name, and its real state can be read back and ends the watch.
+    let mut last = None;
+    let done = cups::watch_job(|| cups::job_info(&uri, id).inspect(|i| last = Some(i.clone())), |m| eprintln!("E2E job status: {m}"), std::time::Duration::from_millis(300), 100);
+    let info = last.expect("job state readable");
+    assert_eq!(info.user, cups::login_name(), "{info:?}");
+    assert!(done, "watch ended on a finished job: {info:?}");
+    assert!([7, 8, 9].contains(&info.state), "{info:?}");
 
     let mut got = None;
     for _ in 0..100 {
@@ -427,9 +459,69 @@ fn paper_labels_are_plain_words() {
     assert_eq!(l("na_letter_8.5x11in", 21590, 27940), "Letter");
     assert_eq!(l("iso_a4_210x297mm", 21000, 29700), "A4");
     assert_eq!(l("iso_a6_105x148mm", 10500, 14800), "A6");
-    assert_eq!(l("oe_photo-l_3.5x5in", 8890, 12700), "3.5 × 5 in (L)");
-    assert_eq!(l("jpn_hagaki_100x148mm", 10000, 14800), "4 × 6 in postcard");
+    assert_eq!(l("oe_photo-l_3.5x5in", 8890, 12700), "3.5 × 5 in");
+    assert_eq!(l("jpn_hagaki_100x148mm", 10000, 14800), "4 × 6 in");
     assert_eq!(l("na_foo_4.25x7.5in", 10795, 19050), "4.25 × 7.5 in");
     assert_eq!(l("iso_b7_88x125mm", 8800, 12500), "88 × 125 mm");
-    assert_eq!(l("custom_10160x15240", 10160, 15240), "102 × 152 mm");
+    assert_eq!(l("custom_10160x15240", 10160, 15240), "4 × 6 in");
+    assert_eq!(l("custom_5400x8600", 5400, 8600), "Credit-card size");
+    assert_eq!(l("custom_8900x11900", 8900, 11900), "3.5 × 4.7 in");
+    assert_eq!(l("custom_8800x12500", 8800, 12500), "88 × 125 mm");
+    // by dimension alone, within 1 mm, either orientation
+    assert_eq!(l("custom_x", 14800, 10050), "4 × 6 in");
+    assert_eq!(l("custom_x", 21590, 27940), "Letter");
+    assert_eq!(l("custom_x", 21050, 29700), "A4");
+}
+
+// ------------------------------------------------------------ job progress words
+
+fn ji(state: i32) -> cups::JobInfo {
+    cups::JobInfo { state, ..Default::default() }
+}
+
+#[test]
+fn job_states_map_to_plain_words() {
+    let m = |i: &cups::JobInfo| cups::job_message(i);
+    assert_eq!(m(&ji(9)), ("Printed".into(), true));
+    assert_eq!(m(&ji(7)), ("Canceled".into(), true));
+    assert_eq!(m(&ji(5)), ("Printing…".into(), false));
+    assert_eq!(m(&cups::JobInfo { state: 8, message: "Out of ink".into(), ..Default::default() }), ("Failed: Out of ink".into(), true));
+    assert_eq!(m(&ji(8)), ("Failed".into(), true));
+    assert_eq!(m(&cups::JobInfo { state: 3, ahead: true, ..Default::default() }), ("Waiting: another job is ahead of this one".into(), false));
+    assert!(!m(&ji(3)).1);
+    let stuck = "The printer isn't responding. Check its screen, or turn it off and on.";
+    assert_eq!(m(&ji(6)), (stuck.into(), false));
+    assert_eq!(m(&cups::JobInfo { state: 5, reasons: vec!["printer-stopped".into()], ..Default::default() }), (stuck.into(), false));
+    assert_eq!(m(&cups::JobInfo { state: 3, silent: true, ahead: true, ..Default::default() }), (stuck.into(), false));
+    // nothing here ever claims "Sent"
+    for s in 0..12 {
+        assert!(!cups::job_message(&ji(s)).0.contains("Sent"));
+    }
+}
+
+#[test]
+fn watching_a_job_stops_on_completion_and_on_cancel() {
+    for (end, word) in [(9, "Printed"), (7, "Canceled"), (8, "Failed")] {
+        let mut seq = vec![ji(3), ji(5), ji(5), ji(end), ji(5)].into_iter();
+        let mut polls = 0;
+        let mut said = vec![];
+        let done = cups::watch_job(|| { polls += 1; Ok(seq.next().unwrap()) }, |m| said.push(m), std::time::Duration::ZERO, 50);
+        assert!(done);
+        assert_eq!(polls, 4, "no polling after the end ({word})");
+        assert_eq!(said.last().map(String::as_str), Some(word), "{said:?}");
+        assert_eq!(said.iter().filter(|m| *m == "Printing…").count(), 1, "unchanged words are not repeated");
+    }
+}
+
+#[test]
+fn watching_reports_a_silent_printer_and_gives_up() {
+    let mut said = vec![];
+    let done = cups::watch_job(|| Err("timeout".into()), |m| said.push(m), std::time::Duration::ZERO, 5);
+    assert!(!done);
+    assert_eq!(said, ["The printer isn't responding. Check its screen, or turn it off and on."]);
+    // one lost poll alone is not reported
+    let mut seq = vec![Err("x".to_string()), Ok(ji(9))].into_iter();
+    let mut said = vec![];
+    assert!(cups::watch_job(|| seq.next().unwrap(), |m| said.push(m), std::time::Duration::ZERO, 5));
+    assert_eq!(said, ["Printed"]);
 }

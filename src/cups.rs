@@ -92,6 +92,8 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
     let tm = [top_margin("media-left-margin-supported"), top_margin("media-right-margin-supported"), top_margin("media-top-margin-supported"), top_margin("media-bottom-margin-supported")];
     let all_zero_ok = tm.iter().all(|v| v.contains(&0));
     let default_margin: [i32; 4] = std::array::from_fn(|i| tm[i].iter().copied().filter(|&v| v > 0).min().unwrap_or(0));
+    // Names the printer lists for sizes (a CUPS queue's media-col-database often has sizes without names).
+    let named: Vec<(String, i32, i32)> = list("media-supported").into_iter().filter_map(|n| crate::paper::parse(&n).map(|p| (n, p.w.min(p.h), p.w.max(p.h)))).collect();
     let mut by_size: Vec<Media> = Vec::new();
     let add = |by_size: &mut Vec<Media>, name: String, w: i32, h: i32, borderless: bool, margins: Option<[i32; 4]>| {
         if crate::paper::hidden(&name) {
@@ -120,7 +122,8 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
                     _ => None,
                 }
             };
-            let name = member(m, "media-size-name").and_then(|v| strs(v).into_iter().next()).unwrap_or_else(|| format!("custom_{x}x{y}"));
+            let name = member(m, "media-size-name").and_then(|v| strs(v).into_iter().next()).or_else(|| named.iter().find(|(n, a, b)| *a == x.min(y) && *b == x.max(y) && !n.contains("borderless")).map(|n| n.0.clone()))
+                .unwrap_or_else(|| format!("custom_{x}x{y}"));
             add(&mut by_size, name, x, y, mg == Some([0; 4]), mg);
         }
     }
@@ -295,6 +298,7 @@ pub fn print(j: Job) -> Result<i32, String> {
     let op = IppOperationBuilder::print_job(uri(j.printer_uri)?, payload)
         .document_format(j.format)
         .job_title(j.name)
+        .user_name(login_name())
         .attributes(attrs)
         .build()
         .map_err(|e| e.to_string())?;
@@ -308,4 +312,118 @@ pub fn print(j: Job) -> Result<i32, String> {
         .find_map(|g| g.get("job-id"))
         .and_then(|a| a.value().as_integer().copied())
         .ok_or_else(|| "no job id returned".into())
+}
+
+/// The login name sent as requesting-user-name.
+pub fn login_name() -> String {
+    std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "photographer".into())
+}
+
+// ---------------------------------------------------------------- job progress
+
+/// What the printer or CUPS says about one job.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JobInfo {
+    /// IPP job-state: 3 pending, 4 held, 5 processing, 6 stopped, 7 canceled, 8 aborted, 9 completed.
+    pub state: i32,
+    pub reasons: Vec<String>,
+    /// job-state-message / printer-state-message, whichever says why.
+    pub message: String,
+    /// Another unfinished job with a lower id is queued on the same printer.
+    pub ahead: bool,
+    /// The printer (or CUPS) did not answer the last few polls.
+    pub silent: bool,
+    /// Who the job is filed under (job-originating-user-name).
+    pub user: String,
+}
+
+/// Plain words for a job's state and whether the job has reached its end (polling stops).
+pub fn job_message(i: &JobInfo) -> (String, bool) {
+    let has = |r: &str| i.reasons.iter().any(|x| x.starts_with(r));
+    let stuck = i.silent || i.state == 6 || has("printer-stopped") || has("offline-report") || has("connecting-to-printer");
+    let why = i.message.trim();
+    match i.state {
+        9 => ("Printed".into(), true),
+        7 => ("Canceled".into(), true),
+        8 => (if why.is_empty() { "Failed".into() } else { format!("Failed: {why}") }, true),
+        _ if stuck => ("The printer isn't responding. Check its screen, or turn it off and on.".into(), false),
+        5 => ("Printing…".into(), false),
+        4 => ("Waiting: this job is on hold".into(), false),
+        3 if i.ahead => ("Waiting: another job is ahead of this one".into(), false),
+        _ => ("Waiting for the printer…".into(), false),
+    }
+}
+
+fn job_request(printer_uri: &str, id: i32, timeout: Duration) -> Result<IppRequestResponse, String> {
+    let mut req = IppOperationBuilder::get_job_attributes(uri(printer_uri)?, id).user_name(login_name()).build().map_err(|e| e.to_string())?.into_ipp_request();
+    let want = IppValue::Array(["job-id", "job-state", "job-state-reasons", "job-state-message", "job-printer-state-message", "job-printer-state-reasons", "job-originating-user-name"].iter().filter_map(|s| IppValue::new_keyword(*s).ok()).collect());
+    req.attributes_mut().add(DelimiterTag::OperationAttributes, attr("requested-attributes", want)?);
+    client_with(printer_uri, timeout)?.send(req).map_err(|e| e.to_string())
+}
+
+/// Get-Job-Attributes (plus a look at the queue for jobs ahead), with short timeouts.
+pub fn job_info(printer_uri: &str, id: i32) -> Result<JobInfo, String> {
+    let t = Duration::from_secs(4);
+    let resp = job_request(printer_uri, id, t)?;
+    if !resp.header().status_code().is_success() {
+        // A finished job eventually leaves the history: "not found" means it is over; anything else is an error.
+        if format!("{:?}", resp.header().status_code()).contains("NotFound") {
+            return Ok(JobInfo { state: 9, ..JobInfo::default() });
+        }
+        return Err(format!("{:?}", resp.header().status_code()));
+    }
+    let g = resp.attributes().groups_of(DelimiterTag::JobAttributes).next().ok_or("no job attributes")?;
+    let state = g.get("job-state").and_then(|a| ints(a.value()).first().copied()).unwrap_or(0);
+    let s = |n: &str| g.get(n).map(|a| strs(a.value())).unwrap_or_default();
+    let mut reasons = s("job-state-reasons");
+    reasons.extend(s("job-printer-state-reasons"));
+    let message = s("job-printer-state-message").into_iter().chain(s("job-state-message")).find(|m| !m.trim().is_empty()).unwrap_or_default();
+    let user = s("job-originating-user-name").into_iter().next().unwrap_or_default();
+    let mut info = JobInfo { state, reasons, message, ahead: false, silent: false, user };
+    if state == 3 {
+        info.ahead = jobs_ahead(printer_uri, id, t).unwrap_or(false);
+    }
+    Ok(info)
+}
+
+fn jobs_ahead(printer_uri: &str, id: i32, timeout: Duration) -> Result<bool, String> {
+    let mut req = IppOperationBuilder::get_jobs(uri(printer_uri)?).build().map_err(|e| e.to_string())?.into_ipp_request();
+    req.attributes_mut().add(DelimiterTag::OperationAttributes, attr("which-jobs", IppValue::new_keyword("not-completed").map_err(|e| e.to_string())?)?);
+    req.attributes_mut().add(DelimiterTag::OperationAttributes, attr("requested-attributes", IppValue::new_keyword("job-id").map_err(|e| e.to_string())?)?);
+    let resp = client_with(printer_uri, timeout)?.send(req).map_err(|e| e.to_string())?;
+    Ok(resp.attributes().groups_of(DelimiterTag::JobAttributes).any(|g| g.get("job-id").and_then(|a| a.value().as_integer().copied()).is_some_and(|j| j < id)))
+}
+
+/// Poll `fetch` every `every` until the job is over (printed, canceled, failed) or `give_up_after` polls; each
+/// new wording goes to `report`. A poll that errors twice in a row counts as the printer not answering.
+/// Returns true when the job reached its end.
+pub fn watch_job(mut fetch: impl FnMut() -> Result<JobInfo, String>, mut report: impl FnMut(String), every: Duration, give_up_after: usize) -> bool {
+    let (mut last, mut errors) = (String::new(), 0);
+    for n in 0..give_up_after {
+        if n > 0 {
+            std::thread::sleep(every);
+        }
+        let info = match fetch() {
+            Ok(i) => {
+                errors = 0;
+                i
+            }
+            Err(_) => {
+                errors += 1;
+                if errors < 2 {
+                    continue;
+                }
+                JobInfo { silent: true, ..JobInfo::default() }
+            }
+        };
+        let (msg, done) = job_message(&info);
+        if msg != last {
+            report(msg.clone());
+            last = msg;
+        }
+        if done {
+            return true;
+        }
+    }
+    false
 }

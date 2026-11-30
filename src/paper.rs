@@ -34,10 +34,10 @@ fn num(v: f64) -> String {
 
 fn friendly(key: &str) -> Option<&'static str> {
     Some(match key {
-        "jpn_hagaki" | "om_postcard" => "4 × 6 in postcard",
-        "om_dsc-photo" => "3.5 × 4.7 in (L)",
+        "jpn_hagaki" | "om_postcard" => "4 × 6 in",
+        "om_dsc-photo" => "3.5 × 4.7 in",
         "om_card" | "om_54x-86mm" => "Credit-card size",
-        "oe_photo-l" | "oe_l" => "3.5 × 5 in (L)",
+        "oe_photo-l" | "oe_l" => "3.5 × 5 in",
         "na_letter" => "Letter",
         "na_legal" => "Legal",
         "na_executive" => "Executive",
@@ -49,8 +49,29 @@ fn friendly(key: &str) -> Option<&'static str> {
     })
 }
 
-/// Label for a media name and its size (1/100 mm). Never a raw code.
+/// Names for sizes (1/100 mm, portrait) that people know; matched within 1 mm.
+const KNOWN: [(i32, i32, &str); 8] = [
+    (5400, 8600, "Credit-card size"),
+    (8900, 11900, "3.5 × 4.7 in"),
+    (10000, 14800, "4 × 6 in"),
+    (10160, 15240, "4 × 6 in"),
+    (21000, 29700, "A4"),
+    (21590, 27940, "Letter"),
+    (14800, 21000, "A5"),
+    (21590, 35560, "Legal"),
+];
+
+/// Name for a size alone, when it is a well-known paper.
+pub fn label_for_size(w: i32, h: i32) -> Option<&'static str> {
+    let (a, b) = (w.min(h), w.max(h));
+    KNOWN.iter().find(|k| (k.0 - a).abs() <= 100 && (k.1 - b).abs() <= 100).map(|k| k.2)
+}
+
+/// The one label for any source (media name, media-col with or without a name, bare size). Never a raw code.
 pub fn label(name: &str, w: i32, h: i32) -> String {
+    if let Some(k) = label_for_size(w, h) {
+        return k.into();
+    }
     if let Some(p) = parse(name) {
         if let Some(f) = friendly(&p.key) {
             return f.into();
@@ -85,13 +106,13 @@ mod tests {
     #[test]
     fn selphy_cups_queue_list() {
         let l = labels(&["om_card_54x86mm", "om_54x-86mm.borderless_54x86mm", "om_dsc-photo_89x119mm", "om_89x-119mm.borderless_89x119mm", "jpn_hagaki_100x148mm", "om_postcard.borderless_100x148mm", "custom_min_53x85mm", "custom_max_102x153mm"]);
-        assert_eq!(l, ["Credit-card size", "3.5 × 4.7 in (L)", "4 × 6 in postcard"]);
+        assert_eq!(l, ["Credit-card size", "3.5 × 4.7 in", "4 × 6 in"]);
     }
 
     #[test]
     fn selphy_direct_list() {
         let l = labels(&["jpn_hagaki_100x148mm", "om_dsc-photo_89x119mm", "om_card_54x86mm", "custom_min_53x85mm", "custom_max_102x153mm"]);
-        assert_eq!(l, ["4 × 6 in postcard", "3.5 × 4.7 in (L)", "Credit-card size"]);
+        assert_eq!(l, ["4 × 6 in", "3.5 × 4.7 in", "Credit-card size"]);
     }
 
     #[test]

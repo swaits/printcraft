@@ -9,14 +9,16 @@ and print it with careful color management. No printer driver packages are neede
   announced over mDNS/DNS-SD (`_ipp._tcp`), including USB printers served by `ipp-usb`.
 - Reads paper sizes, borderless support, resolutions and accepted formats from the printer's own IPP attributes
   (nothing about paper is hard-coded).
-- Sidebar, top to bottom: Printer, Paper (the paper loaded in the printer, plain names such as "4 × 6 in postcard", Letter, A4),
+- Sidebar, top to bottom: Printer, Paper (the paper loaded in the printer, plain names such as "4 × 6 in", Letter, A4),
   Print size, Border, Cut marks, Profile, Copies, Print. The preview is the exact sheet that comes out.
 - Borderless is used whenever the printer offers it. Printers that cannot print to the edge show their unprintable edge in grey.
   A thin strip (`BORDERLESS_TRIM_MM`, 2 mm) just inside each borderless edge is dimmed: printers enlarge a borderless page a
   little, so that part is printed past the paper and trimmed off. Cut marks stay out of it.
 - Print size: Original shape, Full page, Square, and the standard sizes (2.5 × 3.5 wallet, 2 × 3, 3.5 × 5, 4 × 6, 5 × 7, 8 × 10,
   8.5 × 11) that fit the paper. When a size fits more than once the same photo is repeated on the sheet ("2 per sheet"; the
-  count can be lowered). Sizes print at exactly their nominal size and are never shrunk; N per sheet is how many whole prints fit (2 × 3 in twice on a 100 × 148 mm postcard).
+  count can be lowered). Sizes print at exactly their nominal size and are never shrunk; N per sheet is how many whole prints fit (3 × 2 in twice on a 100 × 148 mm sheet).
+  A fixed size takes the photo's orientation (landscape photo: 3 × 2 in cells; portrait: 2 × 3 in; square: as listed), the sheet is turned
+  whichever way holds more prints, and a size with no whole print that way is not offered. Rotating the photo turns the cells with it.
   Fixed sizes always crop to fill: drag to pan, scroll or the slider to zoom; every print on the sheet is framed the same.
   Copies is the number of sheets.
 - Border (None, Thin 3 mm, Wide 8 mm) applies to Original shape, Full page and Square; a fixed size leaves its own white space.
@@ -26,6 +28,8 @@ and print it with careful color management. No printer driver packages are neede
   marks, the colour profile per paper (and per paper type when the printer reports one), and the last printer. Not remembered:
   crop, zoom, rotation, copies. A different loaded paper wins; the size falls back to Full page if it no longer fits.
   Warns under 200 ppi.
+- After Print the job is followed (Get-Job-Attributes every 2 s) and the status line shows its real state: Printing…, Printed,
+  Waiting: another job is ahead of this one, The printer isn't responding…, Canceled, Failed: <reason>. Jobs are filed under the login name.
 - Sends the exact page-size pixels (for example 1200x1800 for 4x6 in at 300 dpi) as a lossless PWG raster
   (or Apple URF); JPEG (quality 98) only if the printer offers nothing lossless. The job asks for
   `print-scaling=none` so nothing re-scales it.
