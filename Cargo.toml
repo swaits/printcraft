@@ -6,6 +6,8 @@ description = "Simple, color-managed photo printing over IPP"
 license = "MIT"
 
 [dependencies]
+ab_glyph = "0.2"
+epaint_default_fonts = "0.37"
 rayon = "1.10"
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 ipp = { version = "8.0.0", default-features = false, features = ["client"] }

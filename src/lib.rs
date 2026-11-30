@@ -11,6 +11,8 @@ pub mod job;
 pub mod layout;
 pub mod paper;
 pub mod profiles;
+pub mod quiet;
+pub mod chart;
 pub mod settings;
 pub mod sheet;
 pub mod raster;

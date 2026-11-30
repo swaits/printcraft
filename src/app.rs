@@ -7,7 +7,7 @@ use crate::imgio::{self, Image};
 use crate::layout::{self, Crop, Margins};
 use crate::settings::{self, Store};
 use crate::sheet::{self, Border, Size};
-use crate::{discover, job, profiles, theme};
+use crate::{discover, job, profiles, quiet, theme};
 use eframe::egui::{self, Align2, Color32, RichText, Sense, Stroke, StrokeKind};
 use lcms2::Intent;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,8 @@ enum Msg {
     Printed(Result<(i32, f64), String>, String),
     /// Live wording for the submitted job (id, text).
     JobStatus(i32, String),
+    /// Status wording shown as it is (a quiet printer).
+    StatusText(String),
     ProfileAdded(Result<PathBuf, String>),
 }
 
@@ -449,13 +451,14 @@ impl App {
                     self.busy = None;
                     self.status = match r {
                         Ok((id, secs)) => {
-                            self.watch_job(ctx, id, uri);
-                            format!("Waiting for the printer… (job {id}; prepared in {secs:.1} s)")
+                            self.watch_job(ctx, id, uri.clone());
+                            if quiet::applies(&uri) { cups::QUIET_WORDS.to_string() } else { format!("Waiting for the printer… (job {id}; prepared in {secs:.1} s)") }
                         }
                         Err(e) => format!("Print failed: {e}"),
                     };
                 }
                 Msg::JobStatus(id, text) => self.status = format!("{text} (job {id})"),
+                Msg::StatusText(text) => self.status = text,
             }
         }
     }
@@ -463,12 +466,21 @@ impl App {
     /// Follow a submitted job in the background and show what the printer really says.
     fn watch_job(&self, ctx: &egui::Context, id: i32, uri: String) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let (tx2, ctx2) = (tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let report = |m: String| {
                 let _ = tx.send(Msg::JobStatus(id, m));
                 ctx.request_repaint();
             };
-            cups::watch_job(|| cups::job_info(&uri, id), report, std::time::Duration::from_secs(2), 600);
+            if quiet::applies(&uri) {
+                // The printer is left alone: the words are shown as they are, without a job number.
+                job::follow(&uri, id, |m| {
+                    let _ = tx2.send(Msg::StatusText(m));
+                    ctx2.request_repaint();
+                });
+            } else {
+                cups::watch_job(|| cups::job_info(&uri, id), report, std::time::Duration::from_secs(2), 600);
+            }
         });
     }
 
@@ -556,13 +568,11 @@ impl App {
                 .and_then(|mut page| {
                     sheet::compose(&mut page, &px);
                     t.lap("  render page (colour, resample, dither)");
-                    job::make_document(&page, lay.page_px.0, lay.page_px.1, landscape, dpi, &media, format)
+                    let r = job::submit(&page, lay.page_px.0, lay.page_px.1, landscape, dpi, &pr.uri, &caps, &media, borderless, copies, format, &name);
+                    t.lap("  encode document and send");
+                    r
                 })
-                .and_then(|data| {
-                    t.lap("  encode document");
-                    let secs = started.elapsed().as_secs_f64();
-                    cups::print(cups::Job { printer_uri: &pr.uri, caps: &caps, media: &media, borderless, copies, dpi, format, data, name: &name }).map(|id| (id, secs))
-                });
+                .map(|id| (id, started.elapsed().as_secs_f64()));
             t.done();
             let _ = tx.send(Msg::Printed(r, pr.uri.clone()));
             ctx.request_repaint();

@@ -55,7 +55,8 @@ fn tiff_bytes(rgb: &[u16], w: usize, h: usize, icc: &[u8]) -> Vec<u8> {
 /// JPEG whose ICC profile is split over several APP2 segments.
 fn jpeg_bytes(rgb: &[u16], w: usize, h: usize, icc: &[u8]) -> Vec<u8> {
     let px: Vec<u8> = rgb.iter().map(|v| (v >> 8) as u8).collect();
-    let base = crate::raster::jpeg(&px, w, h).unwrap();
+    let mut base = Vec::new();
+    jpeg_encoder::Encoder::new(&mut base, 98).encode(&px, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).unwrap();
     let chunks: Vec<&[u8]> = icc.chunks(400).collect();
     assert!(chunks.len() >= 2, "profile must need several segments");
     let mut out = base[..2].to_vec();
@@ -303,15 +304,24 @@ fn files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// Fake IPP Everywhere 4x6 printer (CUPS ippeveprinter) -> discovery -> caps -> Print-Job -> compare pixels.
 #[test]
 fn end_to_end_print_to_ippeveprinter() {
+    e2e("pwg");
+}
+
+#[test]
+fn end_to_end_jpeg_to_ippeveprinter() {
+    e2e("jpeg");
+}
+
+fn e2e(short: &str) {
     use crate::{discover, job, layout};
     if std::process::Command::new("ippeveprinter").arg("--version").output().is_err() {
         eprintln!("E2E NOT RUN: ippeveprinter not installed");
         return;
     }
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let dir = std::env::temp_dir().join(format!("pc-e2e-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pc-e2e-{short}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let name = format!("PrintCraft E2E {}", std::process::id());
+    let name = format!("PrintCraft E2E {short} {}", std::process::id());
     let conf = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/selphy.conf");
     let child = std::process::Command::new("prlimit")
         .args(["--core=1:1", "--", "ippeveprinter", "-k", "-d"])
@@ -356,9 +366,10 @@ fn end_to_end_print_to_ippeveprinter() {
     });
     assert_eq!(lay.page_px, (1800, 1200));
     let page = render_page(&img, &lay, None, Intent::RelativeColorimetric).unwrap();
-    let format = cups::pick_format(&caps).unwrap();
+    let format = cups::pick_format_with(&caps, Some(short)).unwrap();
+    assert_eq!(Some(format), cups::format_of(short));
     let doc = job::make_document(&page, 1800, 1200, true, dpi, &media, format).unwrap();
-    let id = cups::print(cups::Job { printer_uri: &uri, caps: &caps, media: &media, borderless: true, copies: 1, dpi, format, data: doc, name: "e2e" }).unwrap();
+    let id = cups::print_with(cups::Job { printer_uri: &uri, caps: &caps, media: &media, borderless: true, copies: 1, dpi, format, data: doc, name: "e2e" }, None).unwrap();
     eprintln!("E2E job id {id}, format {format}");
     // The job is filed under the login name, and its real state can be read back and ends the watch.
     let mut last = None;
@@ -378,9 +389,20 @@ fn end_to_end_print_to_ippeveprinter() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let got = got.expect("no document reached the printer spool");
-    let (rw, rh, px) = crate::raster::decode_raster(&got).unwrap();
-    assert_eq!((rw, rh), (1200, 1800), "printer received the device-native portrait raster");
     let expect = layout::rotate_cw(&page, 1800, 1200);
+    let (rw, rh, px) = if short == "jpeg" {
+        let info = crate::raster::jpeg_info(&got).unwrap();
+        assert_eq!((info.w, info.h, info.density), (1200, 1800, Some((300, 300, 1))));
+        let mut d = jpeg_decoder::Decoder::new(&got[..]);
+        let px = d.decode().unwrap();
+        let md = d.info().unwrap();
+        let err = px.iter().zip(&expect).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs() as u64).sum::<u64>() as f64 / px.len() as f64;
+        assert!(err < 3.0, "mean JPEG error {err}");
+        (md.width as usize, md.height as usize, expect.clone())
+    } else {
+        crate::raster::decode_raster(&got).unwrap()
+    };
+    assert_eq!((rw, rh), (1200, 1800), "printer received the device-native portrait page");
     assert!(px == expect, "received pixels differ from the pipeline output");
     eprintln!("E2E received {rw}x{rh}, {} bytes, pixels identical to the pipeline output", got.len());
 }
@@ -427,7 +449,7 @@ fn exif_orientation_applied_to_png_jpeg_and_tiff() {
 
     // JPEG APP1 (lossy, so only the shape is checked).
     let px: Vec<u8> = tagged_px().iter().map(|v| (v >> 8) as u8).collect();
-    let jpg = crate::raster::jpeg(&px, 3, 2).unwrap();
+    let jpg = crate::raster::jpeg(&px, 3, 2, 300).unwrap();
     let mut seg = b"Exif\0\0".to_vec();
     seg.extend(exif_tiff(6));
     let mut tagged = jpg[..2].to_vec();
@@ -524,4 +546,204 @@ fn watching_reports_a_silent_printer_and_gives_up() {
     let mut said = vec![];
     assert!(cups::watch_job(|| seq.next().unwrap(), |m| said.push(m), std::time::Duration::ZERO, 5));
     assert_eq!(said, ["Printed"]);
+}
+
+// ------------------------------------------------------------ quiet printing, job audit, JPEG
+
+fn ipp_reply(op: u16, reqid: [u8; 4]) -> Vec<u8> {
+    let mut r = vec![1, 1, 0, 0];
+    r.extend_from_slice(&reqid);
+    r.extend_from_slice(&[1, 0x47, 0, 18]);
+    r.extend_from_slice(b"attributes-charset");
+    r.extend_from_slice(&[0, 5]);
+    r.extend_from_slice(b"utf-8");
+    r.extend_from_slice(&[0x48, 0, 27]);
+    r.extend_from_slice(b"attributes-natural-language");
+    r.extend_from_slice(&[0, 2]);
+    r.extend_from_slice(b"en");
+    match op {
+        2 => {
+            r.extend_from_slice(&[2, 0x21, 0, 6]);
+            r.extend_from_slice(b"job-id");
+            r.extend_from_slice(&[0, 4, 0, 0, 0, 7]);
+        }
+        _ => {
+            r.extend_from_slice(&[4, 0x23, 0, 13]);
+            r.extend_from_slice(b"printer-state");
+            r.extend_from_slice(&[0, 4, 0, 0, 0, 3]);
+        }
+    }
+    r.push(3);
+    r
+}
+
+/// Fake printer: answers every IPP request, records (when, operation) of each.
+type ReqLog = std::sync::Arc<std::sync::Mutex<Vec<(std::time::Instant, u16)>>>;
+
+fn fake_printer() -> (u16, ReqLog) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let lg = log.clone();
+    std::thread::spawn(move || {
+        for conn in l.incoming().flatten() {
+            let lg = lg.clone();
+            std::thread::spawn(move || {
+                let mut rd = BufReader::new(conn.try_clone().unwrap());
+                let mut conn = conn;
+                loop {
+                    let (mut len, mut chunked, mut line) = (0usize, false, String::new());
+                    let mut first = true;
+                    loop {
+                        line.clear();
+                        if rd.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if first {
+                            first = false;
+                            continue;
+                        }
+                        let l = line.to_lowercase();
+                        if let Some(v) = l.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        chunked |= l.starts_with("transfer-encoding:") && l.contains("chunked");
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = Vec::new();
+                    if chunked {
+                        loop {
+                            line.clear();
+                            rd.read_line(&mut line).unwrap();
+                            let n = usize::from_str_radix(line.trim(), 16).unwrap_or(0);
+                            let mut c = vec![0; n + 2];
+                            rd.read_exact(&mut c).unwrap();
+                            body.extend_from_slice(&c[..n]);
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                    } else {
+                        body = vec![0; len];
+                        rd.read_exact(&mut body).unwrap();
+                    }
+                    let op = u16::from_be_bytes([body[2], body[3]]);
+                    lg.lock().unwrap().push((std::time::Instant::now(), op));
+                    let r = ipp_reply(op, body[4..8].try_into().unwrap());
+                    let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\n\r\n", r.len());
+                    let _ = conn.write_all(&r);
+                }
+            });
+        }
+    });
+    (port, log)
+}
+
+fn selphy_caps() -> (cups::Caps, cups::Media) {
+    let media = cups::Media { name: "jpn_hagaki_100x148mm".into(), label: "4x6".into(), w: 10000, h: 14800, borderless: true, margins: [370, 250, 250, 370], source: Some("photo".into()), media_type: Some("photographic".into()) };
+    let caps = cups::Caps {
+        media: vec![media.clone()],
+        dpi_supported: vec![300],
+        formats: ["image/urf", "application/octet-stream", "image/jpeg", "image/pwg-raster"].map(String::from).to_vec(),
+        quality_high: true,
+        color_mode_color: true,
+        scaling_none: true,
+        media_col: true,
+        orientation: true,
+        ..Default::default()
+    };
+    (caps, media)
+}
+
+#[test]
+fn nothing_is_sent_during_the_quiet_period() {
+    use std::time::{Duration, Instant};
+    let (port, log) = fake_printer();
+    let uri = format!("http://127.0.0.1:{port}/ipp/print");
+    let (caps, media) = selphy_caps();
+    let quiet = Duration::from_millis(900);
+    let t0 = Instant::now();
+    let doc = vec![0u8; 100];
+    let id = cups::print_with(cups::Job { printer_uri: &uri, caps: &caps, media: &media, borderless: true, copies: 1, dpi: 300, format: "image/pwg-raster", data: doc, name: "t" }, Some(quiet)).unwrap();
+    assert_eq!(id, 7);
+    assert_eq!(log.lock().unwrap().len(), 1, "exactly one request: the Print-Job");
+    // every way the program talks to a printer is refused without sending anything
+    assert!(cups::fetch_attributes(&uri).is_err());
+    assert!(cups::get_caps(&uri).is_err());
+    assert!(cups::probe(&uri).is_none());
+    assert!(cups::job_info(&uri, id).is_err());
+    assert!(cups::printer_state(&uri).is_err());
+    assert!(cups::print_with(cups::Job { printer_uri: &uri, caps: &caps, media: &media, borderless: true, copies: 1, dpi: 300, format: "image/pwg-raster", data: vec![0; 10], name: "second" }, None).is_err(), "no second job either");
+    assert!(crate::discover::probe_port(port, Duration::from_millis(300), Duration::from_secs(2)).is_none());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(log.lock().unwrap().len(), 1, "still nothing sent");
+    let mut said = Vec::new();
+    cups::confirm_quiet_with(&uri, Duration::from_millis(200), |m| said.push(m));
+    assert_eq!(said, [cups::QUIET_WORDS, "Printed"]);
+    let l = log.lock().unwrap();
+    assert_eq!(l.iter().map(|x| x.1).collect::<Vec<_>>(), [2, 0x0B], "one Print-Job, then one Get-Printer-Attributes");
+    assert!(l[1].0.duration_since(t0) >= quiet, "the status request came only after the quiet period");
+    drop(l);
+    assert!(cups::printer_state(&uri).is_ok(), "after the quiet period the printer is reachable again");
+}
+
+#[test]
+fn print_job_attribute_snapshot_4x6_borderless() {
+    let (caps, media) = selphy_caps();
+    let j = cups::Job { printer_uri: "http://127.0.0.1:60000/ipp/print", caps: &caps, media: &media, borderless: true, copies: 1, dpi: 300, format: "image/pwg-raster", data: vec![0; 5], name: "photo.jpg" };
+    let attrs = cups::job_attributes(&j).unwrap();
+    let text = cups::describe_request(&j, &attrs).replace(&cups::login_name(), "USER");
+    let expect = "operation attributes:
+  attributes-charset = utf-8
+  attributes-natural-language = en
+  printer-uri = http://127.0.0.1:60000/ipp/print
+  requesting-user-name = USER
+  job-name = photo.jpg
+  document-format = image/pwg-raster
+job template attributes:
+  copies = 1
+  media-col = {media-bottom-margin=0, media-left-margin=0, media-right-margin=0, media-size={x-dimension=10000, y-dimension=14800}, media-source=photo, media-top-margin=0, media-type=photographic}
+  orientation-requested = 3
+  print-scaling = none
+  print-quality = 5
+  print-color-mode = color
+  printer-resolution = 300x300in
+document: 5 bytes
+";
+    assert_eq!(text, expect);
+}
+
+#[test]
+fn pwg_header_fields_follow_pwg_5102_4() {
+    let (w, h) = (1181usize, 1748usize);
+    let pwg = crate::raster::pwg_raster(&vec![255; w * h * 3], w, h, 300, (283, 420), "jpn_hagaki_100x148mm", "photographic");
+    let hd = &pwg[4..];
+    let u = |o: usize| u32::from_be_bytes(hd[o..o + 4].try_into().unwrap());
+    assert!(hd.starts_with(b"PwgRaster\0"));
+    assert_eq!((u(276), u(280), u(352), u(356), u(372), u(376)), (300, 300, 283, 420, 1181, 1748));
+    assert_eq!((u(384), u(388), u(392), u(396), u(400), u(420)), (8, 24, 3543, 0, 19, 3));
+    assert_eq!((u(464), u(468), u(472), u(476)), (0, 0, 1181, 1748), "image box is the whole page");
+    assert_eq!(&hd[128..140], b"photographic");
+    let text = crate::raster::describe_document("image/pwg-raster", &pwg);
+    assert!(text.contains("HWResolution=300x300") && text.contains("cupsWidth=1181 cupsHeight=1748 (99.99 x 148.00 mm at 300 dpi)"), "{text}");
+}
+
+#[test]
+fn jpeg_for_a_printer_is_exact_lossless_ish_and_tagged() {
+    let (w, h) = (1181usize, 1748usize);
+    let px: Vec<u8> = (0..w * h * 3).map(|i| ((i / 3 % w) * 255 / w) as u8 ^ (i % 3 * 40) as u8).collect();
+    let jpg = crate::raster::jpeg(&px, w, h, 300).unwrap();
+    let i = crate::raster::jpeg_info(&jpg).unwrap();
+    assert_eq!((i.w, i.h), (1181, 1748));
+    assert!(i.baseline, "baseline, not progressive");
+    assert_eq!(i.sampling, vec![(1, 1), (1, 1), (1, 1)], "4:4:4");
+    assert_eq!(i.max_quant, 1, "quality 100");
+    assert_eq!(i.density, Some((300, 300, 1)), "300 pixels per inch");
+    assert!(i.icc && i.exif_srgb, "sRGB profile and Exif ColorSpace");
+    let mut d = jpeg_decoder::Decoder::new(&jpg[..]);
+    let back = d.decode().unwrap();
+    assert_eq!(back.len(), px.len());
 }

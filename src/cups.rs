@@ -33,6 +33,9 @@ pub struct Media {
     pub borderless: bool,
     /// Unprintable margins l, r, t, b in 1/100 mm for the bordered variant.
     pub margins: [i32; 4],
+    /// media-source and media-type the printer lists for this size (sent back inside media-col).
+    pub source: Option<String>,
+    pub media_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,6 +48,7 @@ pub struct Caps {
     pub color_mode_color: bool,
     pub scaling_none: bool,
     pub media_col: bool,
+    pub orientation: bool,
     pub uuid: Option<String>,
     /// Size (w, h in 1/100 mm, portrait) of the paper that is loaded now, and its media-type if reported.
     pub ready: Option<(i32, i32)>,
@@ -95,7 +99,7 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
     // Names the printer lists for sizes (a CUPS queue's media-col-database often has sizes without names).
     let named: Vec<(String, i32, i32)> = list("media-supported").into_iter().filter_map(|n| crate::paper::parse(&n).map(|p| (n, p.w.min(p.h), p.w.max(p.h)))).collect();
     let mut by_size: Vec<Media> = Vec::new();
-    let add = |by_size: &mut Vec<Media>, name: String, w: i32, h: i32, borderless: bool, margins: Option<[i32; 4]>| {
+    let add = |by_size: &mut Vec<Media>, name: String, w: i32, h: i32, borderless: bool, margins: Option<[i32; 4]>, st: (Option<String>, Option<String>)| {
         if crate::paper::hidden(&name) {
             return;
         }
@@ -103,11 +107,13 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
         match by_size.iter_mut().find(|m| m.w == w && m.h == h) {
             Some(m) => {
                 m.borderless |= borderless;
+                m.source = m.source.take().or(st.0);
+                m.media_type = m.media_type.take().or(st.1);
                 if let Some(mg) = margins.filter(|mg| mg.iter().any(|&v| v > 0)) {
                     m.margins = mg;
                 }
             }
-            None => by_size.push(Media { label: crate::paper::label(&name, w, h), name, w, h, borderless, margins: margins.unwrap_or(default_margin) }),
+            None => by_size.push(Media { label: crate::paper::label(&name, w, h), name, w, h, borderless, margins: margins.unwrap_or(default_margin), source: st.0, media_type: st.1 }),
         }
     };
     if let Some(db) = get(a, "media-col-database") {
@@ -124,13 +130,14 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
             };
             let name = member(m, "media-size-name").and_then(|v| strs(v).into_iter().next()).or_else(|| named.iter().find(|(n, a, b)| *a == x.min(y) && *b == x.max(y) && !n.contains("borderless")).map(|n| n.0.clone()))
                 .unwrap_or_else(|| format!("custom_{x}x{y}"));
-            add(&mut by_size, name, x, y, mg == Some([0; 4]), mg);
+            let st = (member(m, "media-source").and_then(|v| strs(v).into_iter().next()), member(m, "media-type").and_then(|v| strs(v).into_iter().next()));
+            add(&mut by_size, name, x, y, mg == Some([0; 4]), mg, st);
         }
     }
     if by_size.is_empty() {
         for n in list("media-supported") {
             if let Some(p) = crate::paper::parse(&n) {
-                add(&mut by_size, n, p.w, p.h, all_zero_ok, None);
+                add(&mut by_size, n, p.w, p.h, all_zero_ok, None, (None, None));
             }
         }
     }
@@ -156,13 +163,32 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
     c.scaling_none = scaling.is_empty() || scaling.iter().any(|s| s == "none");
     let creation = list("job-creation-attributes-supported");
     c.media_col = creation.is_empty() || creation.iter().any(|s| s == "media-col");
+    c.orientation = creation.is_empty() || creation.iter().any(|s| s == "orientation-requested");
     c.uuid = get(a, "printer-uuid").and_then(|v| strs(v).into_iter().next());
     c
 }
 
-/// Lossless formats first; JPEG only as a last resort.
+/// Lossless formats first; JPEG only as a last resort. `PRINTCRAFT_FORMAT=pwg|jpeg|urf` forces one (testing only;
+/// ignored when the printer does not list it).
 pub fn pick_format(c: &Caps) -> Option<&'static str> {
-    ["image/pwg-raster", "image/urf", "image/jpeg"].into_iter().find(|f| c.formats.iter().any(|x| x == f))
+    pick_format_with(c, std::env::var("PRINTCRAFT_FORMAT").ok().as_deref())
+}
+
+pub fn format_of(short: &str) -> Option<&'static str> {
+    match short {
+        "pwg" => Some("image/pwg-raster"),
+        "jpeg" | "jpg" => Some("image/jpeg"),
+        "urf" => Some("image/urf"),
+        _ => None,
+    }
+}
+
+pub fn pick_format_with(c: &Caps, want: Option<&str>) -> Option<&'static str> {
+    let has = |f: &str| c.formats.iter().any(|x| x == f);
+    if let Some(f) = want.and_then(format_of).filter(|f| has(f)) {
+        return Some(f);
+    }
+    ["image/pwg-raster", "image/urf", "image/jpeg"].into_iter().find(|f| has(f))
 }
 
 /// Print resolution: the supported value nearest 300 dpi (never below it if avoidable).
@@ -176,8 +202,10 @@ fn uri(s: &str) -> Result<Uri, String> {
     s.parse::<Uri>().map_err(|e| e.to_string())
 }
 
-fn client(u: &str) -> Result<IppClient, String> {
-    client_with(u, Duration::from_secs(120))
+/// Every request to a printer goes through here: nothing is sent while the printer is in its quiet period.
+fn send(u: &str, timeout: Duration, req: impl Into<IppRequestResponse>) -> Result<IppRequestResponse, String> {
+    crate::quiet::guard(u)?;
+    client_with(u, timeout)?.send(req).map_err(|e| e.to_string())
 }
 
 fn client_with(u: &str, timeout: Duration) -> Result<IppClient, String> {
@@ -193,7 +221,7 @@ pub fn fetch_attributes(printer_uri: &str) -> Result<IppRequestResponse, String>
         "pwg-raster-document-resolution-supported", "media-ready", "media-col-ready", "media-default",
     ];
     let op = IppOperationBuilder::get_printer_attributes(uri(printer_uri)?).attributes(want).build().map_err(|e| e.to_string())?;
-    let resp = client(printer_uri)?.send(op).map_err(|e| e.to_string())?;
+    let resp = send(printer_uri, Duration::from_secs(120), op)?;
     if !resp.header().status_code().is_success() {
         return Err(format!("printer said {:?}", resp.header().status_code()));
     }
@@ -208,7 +236,7 @@ pub fn probe(printer_uri: &str) -> Option<Printer> {
 /// `probe` with a whole-request timeout.
 pub fn probe_with(printer_uri: &str, timeout: Duration) -> Option<Printer> {
     let op = IppOperationBuilder::get_printer_attributes(uri(printer_uri).ok()?).attributes(["printer-name", "printer-make-and-model", "printer-uuid"]).build().ok()?;
-    let resp = client_with(printer_uri, timeout).ok()?.send(op).ok()?;
+    let resp = send(printer_uri, timeout, op).ok()?;
     if !resp.header().status_code().is_success() {
         return None;
     }
@@ -231,7 +259,7 @@ pub fn list_cups_queues() -> Result<Vec<Printer>, String> {
     )
     .map_err(|e| e.to_string())?;
     req.attributes_mut().add(DelimiterTag::OperationAttributes, attr);
-    let resp = client(CUPS_URI)?.send(req).map_err(|e| e.to_string())?;
+    let resp = send(CUPS_URI, Duration::from_secs(120), req)?;
     let mut out = Vec::new();
     for g in resp.attributes().groups_of(DelimiterTag::PrinterAttributes) {
         let s = |n: &str| g.get(n).and_then(|a| strs(a.value()).into_iter().next());
@@ -272,9 +300,17 @@ pub fn job_attributes(j: &Job) -> Result<Vec<IppAttribute>, String> {
         for (n, val) in [("media-left-margin", m[0]), ("media-right-margin", m[1]), ("media-top-margin", m[2]), ("media-bottom-margin", m[3])] {
             col.insert(n.parse().map_err(|_| "name")?, IppValue::new_integer(val));
         }
+        for (n, val) in [("media-source", &j.media.source), ("media-type", &j.media.media_type)] {
+            if let Some(val) = val {
+                col.insert(n.parse().map_err(|_| "name")?, kw(val)?);
+            }
+        }
         v.push(attr("media-col", IppValue::Collection(col))?);
     } else {
         v.push(attr("media", kw(&j.media.name)?)?);
+    }
+    if j.caps.orientation {
+        v.push(attr("orientation-requested", IppValue::new_enum(3).map_err(|e| e.to_string())?)?); // portrait: pages are already turned to the sheet's native orientation
     }
     if j.caps.scaling_none {
         v.push(attr("print-scaling", kw("none")?)?);
@@ -291,27 +327,106 @@ pub fn job_attributes(j: &Job) -> Result<Vec<IppAttribute>, String> {
     Ok(v)
 }
 
-/// Submit with Print-Job; returns the job id.
+fn show(v: &IppValue) -> String {
+    match v {
+        IppValue::Collection(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{}={}", k.as_str(), show(v))).collect::<Vec<_>>().join(", ")),
+        IppValue::Array(a) => a.iter().map(show).collect::<Vec<_>>().join(","),
+        o => o.to_string(),
+    }
+}
+
+/// Every attribute a Print-Job carries, one per line: the operation attributes, then the job template attributes.
+pub fn describe_request(j: &Job, attrs: &[IppAttribute]) -> String {
+    let mut out = String::from("operation attributes:\n");
+    for (n, v) in [
+        ("attributes-charset", "utf-8".to_string()),
+        ("attributes-natural-language", "en".to_string()),
+        ("printer-uri", j.printer_uri.to_string()),
+        ("requesting-user-name", login_name()),
+        ("job-name", j.name.to_string()),
+        ("document-format", j.format.to_string()),
+    ] {
+        out += &format!("  {n} = {v}\n");
+    }
+    out += "job template attributes:\n";
+    for a in attrs {
+        out += &format!("  {} = {}\n", a.name(), show(a.value()));
+    }
+    out + &format!("document: {} bytes\n", j.data.len())
+}
+
+/// Submit with Print-Job; returns the job id. A printer reached on a loopback ipp-usb endpoint (or any with
+/// `PRINTCRAFT_QUIET=1`) is then left alone for `quiet::per_sheet()` per copy: see `confirm_quiet`.
 pub fn print(j: Job) -> Result<i32, String> {
+    let quiet = crate::quiet::applies(j.printer_uri).then(|| crate::quiet::per_sheet() * j.copies.max(1) as u32);
+    print_with(j, quiet)
+}
+
+/// `print` with the quiet period chosen by the caller (`None`: the printer is not left alone afterwards).
+pub fn print_with(j: Job, quiet: Option<Duration>) -> Result<i32, String> {
     let attrs = job_attributes(&j)?;
+    if std::env::var_os("PRINTCRAFT_TIMING").is_some() {
+        eprintln!("[print job]\n{}{}", describe_request(&j, &attrs), crate::raster::describe_document(j.format, &j.data));
+    }
+    let uri_s = j.printer_uri;
     let payload = IppPayload::new(Cursor::new(j.data));
-    let op = IppOperationBuilder::print_job(uri(j.printer_uri)?, payload)
+    let op = IppOperationBuilder::print_job(uri(uri_s)?, payload)
         .document_format(j.format)
         .job_title(j.name)
         .user_name(login_name())
         .attributes(attrs)
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client(j.printer_uri)?.send(op).map_err(|e| e.to_string())?;
+    let resp = send(uri_s, Duration::from_secs(120), op)?;
     let st = resp.header().status_code();
     if !st.is_success() {
         return Err(format!("printer refused the job: {st:?}"));
+    }
+    if let Some(q) = quiet {
+        crate::quiet::start(uri_s, q);
     }
     resp.attributes()
         .groups_of(DelimiterTag::JobAttributes)
         .find_map(|g| g.get("job-id"))
         .and_then(|a| a.value().as_integer().copied())
         .ok_or_else(|| "no job id returned".into())
+}
+
+/// The one request that ends a quiet period: printer-state (3 idle, 4 processing, 5 stopped).
+pub fn printer_state(printer_uri: &str) -> Result<i32, String> {
+    let op = IppOperationBuilder::get_printer_attributes(uri(printer_uri)?).attributes(["printer-state", "printer-state-reasons"]).build().map_err(|e| e.to_string())?;
+    let resp = send(printer_uri, Duration::from_secs(15), op)?;
+    if !resp.header().status_code().is_success() {
+        return Err(format!("printer said {:?}", resp.header().status_code()));
+    }
+    get(resp.attributes(), "printer-state").and_then(|v| ints(v).first().copied()).ok_or_else(|| "no printer-state".into())
+}
+
+pub const QUIET_WORDS: &str = "Printing\u{2026} (the printer is left alone while it prints)";
+
+/// After `print` on a quiet printer: say so, send nothing until the quiet period is over, then one request to see
+/// that the printer is idle. Each wording goes to `report`.
+pub fn confirm_quiet(printer_uri: &str, report: impl FnMut(String)) {
+    confirm_quiet_with(printer_uri, crate::quiet::QUIET_RECHECK.min(crate::quiet::per_sheet()), report)
+}
+
+/// `confirm_quiet` with the extra waiting time (when the printer is still busy) chosen by the caller.
+pub fn confirm_quiet_with(printer_uri: &str, recheck: Duration, mut report: impl FnMut(String)) {
+    report(QUIET_WORDS.into());
+    for n in 0..=crate::quiet::RECHECKS {
+        crate::quiet::wait(printer_uri);
+        match printer_state(printer_uri) {
+            Ok(3) => return report("Printed".into()),
+            Ok(4) if n < crate::quiet::RECHECKS => {
+                crate::quiet::start(printer_uri, recheck);
+                report(QUIET_WORDS.into());
+            }
+            Ok(4) => return report("Still printing. Check the printer's screen.".into()),
+            Ok(5) => return report("The printer stopped. Check its screen (paper, ink or a jam).".into()),
+            Ok(_) => return report("Printed".into()),
+            Err(_) => return report("The printer isn't responding. Check its screen, or turn it off and on.".into()),
+        }
+    }
 }
 
 /// The login name sent as requesting-user-name.
@@ -358,7 +473,7 @@ fn job_request(printer_uri: &str, id: i32, timeout: Duration) -> Result<IppReque
     let mut req = IppOperationBuilder::get_job_attributes(uri(printer_uri)?, id).user_name(login_name()).build().map_err(|e| e.to_string())?.into_ipp_request();
     let want = IppValue::Array(["job-id", "job-state", "job-state-reasons", "job-state-message", "job-printer-state-message", "job-printer-state-reasons", "job-originating-user-name"].iter().filter_map(|s| IppValue::new_keyword(*s).ok()).collect());
     req.attributes_mut().add(DelimiterTag::OperationAttributes, attr("requested-attributes", want)?);
-    client_with(printer_uri, timeout)?.send(req).map_err(|e| e.to_string())
+    send(printer_uri, timeout, req)
 }
 
 /// Get-Job-Attributes (plus a look at the queue for jobs ahead), with short timeouts.
@@ -390,7 +505,7 @@ fn jobs_ahead(printer_uri: &str, id: i32, timeout: Duration) -> Result<bool, Str
     let mut req = IppOperationBuilder::get_jobs(uri(printer_uri)?).build().map_err(|e| e.to_string())?.into_ipp_request();
     req.attributes_mut().add(DelimiterTag::OperationAttributes, attr("which-jobs", IppValue::new_keyword("not-completed").map_err(|e| e.to_string())?)?);
     req.attributes_mut().add(DelimiterTag::OperationAttributes, attr("requested-attributes", IppValue::new_keyword("job-id").map_err(|e| e.to_string())?)?);
-    let resp = client_with(printer_uri, timeout)?.send(req).map_err(|e| e.to_string())?;
+    let resp = send(printer_uri, timeout, req)?;
     Ok(resp.attributes().groups_of(DelimiterTag::JobAttributes).any(|g| g.get("job-id").and_then(|a| a.value().as_integer().copied()).is_some_and(|j| j < id)))
 }
 

@@ -2,7 +2,37 @@
 
 use printcraft::{app, bench};
 
+/// `--ruler-chart OUT.png [NAME]` and `--print-chart URI --format pwg|jpeg`: command-line test charts; true when handled.
+fn chart_commands() -> bool {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let after = |f: &str| a.iter().position(|x| x == f).and_then(|i| a.get(i + 1)).cloned();
+    if let Some(out) = after("--ruler-chart") {
+        let name = a.get(2).filter(|n| !n.starts_with("--")).cloned().unwrap_or_else(|| "chart".into());
+        let (rgb, w, h) = printcraft::chart::page(300, &name);
+        match printcraft::chart::write_png(std::path::Path::new(&out), &rgb, w, h, 300) {
+            Ok(()) => println!("wrote {out}: {w}x{h} px, 100 x 148 mm at 300 dpi"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return true;
+    }
+    if let Some(uri) = after("--print-chart") {
+        let fmt = after("--format").unwrap_or_else(|| "pwg".into());
+        if let Err(e) = printcraft::chart::print_chart(&uri, &fmt) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return true;
+    }
+    false
+}
+
 fn main() -> eframe::Result {
+    if chart_commands() {
+        return Ok(());
+    }
     if std::env::var_os("PRINTCRAFT_PROBE").is_some() {
         // Read-only: Get-Printer-Attributes against every loopback IPP endpoint (ipp-usb), then print what came back.
         for p in printcraft::discover::probe_loopback() {

@@ -46,6 +46,9 @@ pub const PROBE_TOTAL: Duration = Duration::from_secs(4);
 
 /// Ask one loopback port; gives up after `total` however the server behaves (a hard wall-clock limit, not only the client's).
 pub fn probe_port(port: u16, connect: Duration, total: Duration) -> Option<Printer> {
+    if crate::quiet::port_is_quiet(port) {
+        return None; // the printer is printing: nothing, not even a connection, is sent to it
+    }
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     std::net::TcpStream::connect_timeout(&addr, connect).ok()?;
     let (tx, rx) = std::sync::mpsc::channel();

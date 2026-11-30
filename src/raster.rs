@@ -51,9 +51,12 @@ fn put_str(buf: &mut [u8], off: usize, s: &str) {
     buf[off..off + s.len()].copy_from_slice(s.as_bytes());
 }
 
-/// One-page PWG raster (image/pwg-raster), sRGB 8 bit. `page_pts` is the sheet size in points.
-pub fn pwg_raster(rgb: &[u8], w: usize, h: usize, dpi: u32, page_pts: (u32, u32), media: &str) -> Vec<u8> {
+/// One-page PWG raster (image/pwg-raster, PWG 5102.4), sRGB 8 bit. `page_pts` is the sheet size in points,
+/// `media_type` the media-type keyword. The image box is the whole page (a borderless page has no margins).
+pub fn pwg_raster(rgb: &[u8], w: usize, h: usize, dpi: u32, page_pts: (u32, u32), media: &str, media_type: &str) -> Vec<u8> {
     let mut hd = vec![0u8; 1796];
+    put_str(&mut hd, 0, "PwgRaster");
+    put_str(&mut hd, 128, media_type);
     put_u32(&mut hd, 276, dpi);
     put_u32(&mut hd, 280, dpi);
     put_u32(&mut hd, 340, 1);
@@ -67,7 +70,13 @@ pub fn pwg_raster(rgb: &[u8], w: usize, h: usize, dpi: u32, page_pts: (u32, u32)
     put_u32(&mut hd, 396, 0);
     put_u32(&mut hd, 400, 19); // sRGB
     put_u32(&mut hd, 420, 3);
-    put_u32(&mut hd, 452, 1); // total page count
+    put_u32(&mut hd, 452, 1); // TotalPageCount
+    put_u32(&mut hd, 456, 1); // CrossFeedTransform
+    put_u32(&mut hd, 460, 1); // FeedTransform
+    put_u32(&mut hd, 464, 0); // ImageBoxLeft
+    put_u32(&mut hd, 468, 0); // ImageBoxTop
+    put_u32(&mut hd, 472, w as u32); // ImageBoxRight
+    put_u32(&mut hd, 476, h as u32); // ImageBoxBottom
     put_str(&mut hd, 1732, media);
     let mut out = SYNC_PWG.to_vec();
     out.extend_from_slice(&hd);
@@ -92,13 +101,106 @@ pub fn urf(rgb: &[u8], w: usize, h: usize, dpi: u32) -> Vec<u8> {
     out
 }
 
-/// Baseline JPEG, 4:4:4, quality 98, sRGB declared via the absence of a profile.
-pub fn jpeg(rgb: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
+/// Exif block that only says ColorSpace = sRGB.
+fn exif_srgb() -> Vec<u8> {
+    let mut t = b"Exif\0\0MM\0*\0\0\0\x08".to_vec();
+    t.extend_from_slice(&[0, 1, 0x87, 0x69, 0, 4, 0, 0, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0]); // IFD0: ExifIFDPointer -> 26
+    t.extend_from_slice(&[0, 1, 0xA0, 0x01, 0, 3, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]); // Exif IFD: ColorSpace = 1 (sRGB)
+    t
+}
+
+/// Baseline JPEG for a printer: quality 100, 4:4:4 (no chroma subsampling), an sRGB ICC profile and Exif ColorSpace
+/// = sRGB, JFIF density = `dpi` pixels per inch, exactly `w` x `h` pixels.
+pub fn jpeg(rgb: &[u8], w: usize, h: usize, dpi: u32) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let mut enc = jpeg_encoder::Encoder::new(&mut out, 98);
+    let mut enc = jpeg_encoder::Encoder::new(&mut out, 100);
     enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+    enc.set_density(jpeg_encoder::PixelDensity::dpi(dpi.min(u16::MAX as u32) as u16));
+    if let Ok(icc) = lcms2::Profile::new_srgb().icc() {
+        enc.add_icc_profile(&icc).map_err(|e| e.to_string())?;
+    }
+    enc.add_app_segment(1, exif_srgb()).map_err(|e| e.to_string())?;
     enc.encode(rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// What a JPEG says about itself (read from its markers).
+#[derive(Debug, Default, PartialEq)]
+pub struct JpegInfo {
+    pub w: usize,
+    pub h: usize,
+    pub baseline: bool,
+    /// Sampling factors (horizontal, vertical) of each component.
+    pub sampling: Vec<(u8, u8)>,
+    /// JFIF (x density, y density, unit: 0 none, 1 per inch, 2 per cm).
+    pub density: Option<(u16, u16, u8)>,
+    pub icc: bool,
+    pub exif_srgb: bool,
+    /// Largest quantisation value (1 means quality 100).
+    pub max_quant: u8,
+}
+
+pub fn jpeg_info(d: &[u8]) -> Result<JpegInfo, String> {
+    if !d.starts_with(&[0xFF, 0xD8]) {
+        return Err("not a JPEG".into());
+    }
+    let mut i = JpegInfo::default();
+    let mut p = 2;
+    while p + 4 <= d.len() && d[p] == 0xFF {
+        let m = d[p + 1];
+        let len = u16::from_be_bytes([d[p + 2], d[p + 3]]) as usize;
+        let body = d.get(p + 4..p + 2 + len).ok_or("truncated")?;
+        match m {
+            0xE0 if body.starts_with(b"JFIF\0") && body.len() >= 12 => i.density = Some((u16::from_be_bytes([body[8], body[9]]), u16::from_be_bytes([body[10], body[11]]), body[7])),
+            0xE1 if body.starts_with(b"Exif\0\0") => i.exif_srgb = body.windows(10).any(|w| w == [0xA0, 0x01, 0, 3, 0, 0, 0, 1, 0, 1]),
+            0xE2 if body.starts_with(b"ICC_PROFILE\0") => i.icc = true,
+            0xDB => i.max_quant = i.max_quant.max(body[1..].iter().copied().max().unwrap_or(0)),
+            0xC0..=0xC2 => {
+                i.baseline = m == 0xC0;
+                i.h = u16::from_be_bytes([body[1], body[2]]) as usize;
+                i.w = u16::from_be_bytes([body[3], body[4]]) as usize;
+                i.sampling = body[6..].chunks(3).take(body[5] as usize).map(|c| (c[1] >> 4, c[1] & 15)).collect();
+            }
+            0xDA => break,
+            _ => {}
+        }
+        p += 2 + len;
+    }
+    Ok(i)
+}
+
+/// The page header of a PWG raster, field by field (offsets from PWG 5102.4), for the print log.
+pub fn describe_pwg(d: &[u8]) -> Result<String, String> {
+    if d.len() < 4 + 1796 || !d.starts_with(SYNC_PWG) {
+        return Err("not a PWG raster".into());
+    }
+    let h = &d[4..];
+    let u = |o: usize| u32::from_be_bytes(h[o..o + 4].try_into().unwrap());
+    let s = |o: usize| String::from_utf8_lossy(h[o..o + 64].split(|&b| b == 0).next().unwrap_or(&[])).to_string();
+    Ok(format!(
+        "PWG raster header: PwgRaster={:?} MediaType={:?} PageSizeName={:?}\n  HWResolution={}x{} PageSize={}x{} pt cupsWidth={} cupsHeight={} ({:.2} x {:.2} mm at {} dpi)\n  ImagingBoundingBox={},{},{},{} ImageBox(L,T,R,B)={},{},{},{} NumCopies={} Orientation={} Duplex={}\n  cupsBitsPerColor={} cupsBitsPerPixel={} cupsBytesPerLine={} cupsColorOrder={} cupsColorSpace={} cupsNumColors={} cupsMediaType={} TotalPageCount={} CrossFeed/FeedTransform={}/{}\n",
+        s(0), s(128), s(1732), u(276), u(280), u(352), u(356), u(372), u(376), u(372) as f64 / u(276) as f64 * 25.4, u(376) as f64 / u(280) as f64 * 25.4, u(276),
+        u(284), u(288), u(292), u(296), u(464), u(468), u(472), u(476), u(340), u(344), u(272), u(384), u(388), u(392), u(396), u(400), u(420), u(380), u(452), u(456), u(460)
+    ))
+}
+
+/// A readable description of the document bytes (header fields or JPEG markers) for the print log.
+pub fn describe_document(format: &str, d: &[u8]) -> String {
+    match format {
+        "image/pwg-raster" => describe_pwg(d).unwrap_or_else(|e| e),
+        "image/urf" if d.len() >= 44 => {
+            let u = |o: usize| u32::from_be_bytes(d[o..o + 4].try_into().unwrap());
+            format!("URF page header: bpp={} colorspace={} duplex={} quality={} width={} height={} dpi={}\n", d[12], d[13], d[14], d[15], u(24), u(28), u(32))
+        }
+        "image/jpeg" => match jpeg_info(d) {
+            Ok(i) => format!(
+                "JPEG: {}x{} px, {} sampling {:?}, density {:?} (x, y, unit 1 = per inch), ICC profile {}, Exif ColorSpace sRGB {}, largest quantiser {} (1 = quality 100)\n",
+                i.w, i.h, if i.baseline { "baseline" } else { "non-baseline" }, i.sampling, i.density, i.icc, i.exif_srgb, i.max_quant
+            ),
+            Err(e) => e,
+        },
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -155,7 +257,7 @@ mod tests {
     fn pwg_roundtrip() {
         let (w, h) = (300, 40);
         let img = sample(w, h);
-        let enc = pwg_raster(&img, w, h, 300, (432, 288), "na_index-4x6_4x6in");
+        let enc = pwg_raster(&img, w, h, 300, (432, 288), "na_index-4x6_4x6in", "photographic");
         assert_eq!(decode_raster(&enc).unwrap(), (w, h, img));
     }
 
