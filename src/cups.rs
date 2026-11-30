@@ -26,6 +26,8 @@ pub struct Printer {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Media {
     pub name: String,
+    /// Plain-words name, never a raw code.
+    pub label: String,
     pub w: i32,
     pub h: i32,
     pub borderless: bool,
@@ -44,6 +46,10 @@ pub struct Caps {
     pub scaling_none: bool,
     pub media_col: bool,
     pub uuid: Option<String>,
+    /// Size (w, h in 1/100 mm, portrait) of the paper that is loaded now, and its media-type if reported.
+    pub ready: Option<(i32, i32)>,
+    pub default_size: Option<(i32, i32)>,
+    pub ready_type: Option<String>,
 }
 
 fn all(v: &IppValue) -> Vec<&IppValue> {
@@ -79,47 +85,6 @@ fn member<'a>(m: &'a BTreeMap<ipp::value::IppName, IppValue>, name: &str) -> Opt
     m.iter().find(|(k, _)| k.as_str() == name).map(|(_, v)| v)
 }
 
-/// Parse "na_index-4x6_4x6in" / "jpn_hagaki_100x148mm" style names.
-fn size_from_name(name: &str) -> Option<(i32, i32)> {
-    let last = name.split('_').next_back()?;
-    let (nums, unit) = if let Some(n) = last.strip_suffix("mm") { (n, 100.0) } else { (last.strip_suffix("in")?, 2540.0) };
-    let (a, b) = nums.split_once('x')?;
-    Some(((a.parse::<f64>().ok()? * unit).round() as i32, (b.parse::<f64>().ok()? * unit).round() as i32))
-}
-
-/// Trim "4.0" to "4", keep "3.5".
-fn num(v: f64) -> String {
-    let t = format!("{v:.2}");
-    t.trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
-/// Plain-words paper name from a PWG self-describing media name ("na_index-4x6_4x6in") and its size in 1/100 mm.
-/// Never returns the raw PWG code.
-pub fn paper_label(name: &str, w: i32, h: i32) -> String {
-    let mut parts = name.split('_');
-    let (class, mid) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    let has_size = name.split('_').count() >= 3;
-    match (class, mid) {
-        ("na", "index-4x6") => return "4 × 6 in".into(),
-        ("na", "5x7") => return "5 × 7 in".into(),
-        ("na", "letter") => return "Letter".into(),
-        ("iso", "a4") => return "A4".into(),
-        ("iso", "a6") => return "A6".into(),
-        ("oe", "photo-l") => return "3.5 × 5 in (L)".into(),
-        ("jpn", "hagaki") => return "Hagaki 100 × 148 mm".into(),
-        _ => {}
-    }
-    if has_size && let Some((sw, sh)) = size_from_name(name) {
-        if (sw, sh) == (8900, 12700) {
-            return "3.5 × 5 in (L)".into();
-        }
-        let (a, b) = (sw.min(sh), sw.max(sh));
-        return if name.ends_with("in") { format!("{} × {} in", num(a as f64 / 2540.0), num(b as f64 / 2540.0)) } else { format!("{} × {} mm", num(a as f64 / 100.0), num(b as f64 / 100.0)) };
-    }
-    let (a, b) = (w.min(h), w.max(h));
-    format!("{} × {} mm", (a as f64 / 100.0).round(), (b as f64 / 100.0).round())
-}
-
 pub fn parse_caps(a: &IppAttributes) -> Caps {
     let mut c = Caps::default();
     let list = |n: &str| get(a, n).map(strs).unwrap_or_default();
@@ -129,6 +94,9 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
     let default_margin: [i32; 4] = std::array::from_fn(|i| tm[i].iter().copied().filter(|&v| v > 0).min().unwrap_or(0));
     let mut by_size: Vec<Media> = Vec::new();
     let add = |by_size: &mut Vec<Media>, name: String, w: i32, h: i32, borderless: bool, margins: Option<[i32; 4]>| {
+        if crate::paper::hidden(&name) {
+            return;
+        }
         let (w, h) = if w > h { (h, w) } else { (w, h) };
         match by_size.iter_mut().find(|m| m.w == w && m.h == h) {
             Some(m) => {
@@ -137,7 +105,7 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
                     m.margins = mg;
                 }
             }
-            None => by_size.push(Media { name, w, h, borderless, margins: margins.unwrap_or(default_margin) }),
+            None => by_size.push(Media { label: crate::paper::label(&name, w, h), name, w, h, borderless, margins: margins.unwrap_or(default_margin) }),
         }
     };
     if let Some(db) = get(a, "media-col-database") {
@@ -158,12 +126,18 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
     }
     if by_size.is_empty() {
         for n in list("media-supported") {
-            if let Some((w, h)) = size_from_name(&n) {
-                add(&mut by_size, n, w, h, all_zero_ok, None);
+            if let Some(p) = crate::paper::parse(&n) {
+                add(&mut by_size, n, p.w, p.h, all_zero_ok, None);
             }
         }
     }
     c.media = by_size;
+    let size_of = |n: &str| crate::paper::parse(n).map(|p| (p.w.min(p.h), p.w.max(p.h)));
+    c.ready = list("media-ready").iter().find_map(|n| size_of(n)).or_else(|| {
+        get(a, "media-col-ready").and_then(|v| all(v).into_iter().find_map(|col| if let IppValue::Collection(m) = col { member(m, "media-size-name").and_then(|v| strs(v).first().and_then(|n| size_of(n))) } else { None }))
+    });
+    c.ready_type = get(a, "media-col-ready").and_then(|v| all(v).into_iter().find_map(|col| if let IppValue::Collection(m) = col { member(m, "media-type").and_then(|v| strs(v).into_iter().next()) } else { None }));
+    c.default_size = list("media-default").iter().find_map(|n| size_of(n));
     for v in get(a, "printer-resolution-supported").map(all).unwrap_or_default() {
         if let IppValue::Resolution { cross_feed, units: 3, .. } = v {
             c.dpi_supported.push(*cross_feed);
@@ -209,7 +183,7 @@ pub fn fetch_attributes(printer_uri: &str) -> Result<IppRequestResponse, String>
         "media-col-database", "media-supported", "media-bottom-margin-supported", "media-left-margin-supported", "media-right-margin-supported",
         "media-top-margin-supported", "printer-resolution-supported", "printer-resolution-default", "document-format-supported",
         "print-quality-supported", "print-color-mode-supported", "print-scaling-supported", "job-creation-attributes-supported", "printer-uuid",
-        "pwg-raster-document-resolution-supported",
+        "pwg-raster-document-resolution-supported", "media-ready", "media-col-ready", "media-default",
     ];
     let op = IppOperationBuilder::get_printer_attributes(uri(printer_uri)?).attributes(want).build().map_err(|e| e.to_string())?;
     let resp = client(printer_uri)?.send(op).map_err(|e| e.to_string())?;

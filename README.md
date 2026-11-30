@@ -1,6 +1,6 @@
 # PrintCraft
 
-A small desktop app for printing photos on Linux (egui, Rust). Open a PNG, TIFF or JPEG, crop it to the paper,
+A small desktop app for printing photos on Linux (egui, Rust). Open a PNG, TIFF or JPEG, choose a print size,
 and print it with careful color management. No printer driver packages are needed: PrintCraft talks IPP.
 
 ## What it does
@@ -9,8 +9,23 @@ and print it with careful color management. No printer driver packages are neede
   announced over mDNS/DNS-SD (`_ipp._tcp`), including USB printers served by `ipp-usb`.
 - Reads paper sizes, borderless support, resolutions and accepted formats from the printer's own IPP attributes
   (nothing about paper is hard-coded).
-- Fit / Fill / Border, rotate 90, copies, crop by dragging (pan) and scrolling or the slider (zoom); the crop frame is
-  always locked to the paper aspect. Warns under 200 ppi.
+- Sidebar, top to bottom: Printer, Paper (the paper loaded in the printer, plain names such as "4 × 6 in postcard", Letter, A4),
+  Print size, Border, Cut marks, Profile, Copies, Print. The preview is the exact sheet that comes out.
+- Borderless is used whenever the printer offers it. Printers that cannot print to the edge show their unprintable edge in grey.
+  A thin strip (`BORDERLESS_TRIM_MM`, 2 mm) just inside each borderless edge is dimmed: printers enlarge a borderless page a
+  little, so that part is printed past the paper and trimmed off. Cut marks stay out of it.
+- Print size: Original shape, Full page, Square, and the standard sizes (2.5 × 3.5 wallet, 2 × 3, 3.5 × 5, 4 × 6, 5 × 7, 8 × 10,
+  8.5 × 11) that fit the paper. When a size fits more than once the same photo is repeated on the sheet ("2 per sheet"; the
+  count can be lowered). Sizes may be shrunk up to 4% to fit (2 × 3 in four times on a 100 × 148 mm postcard).
+  Fixed sizes always crop to fill: drag to pan, scroll or the slider to zoom; every print on the sheet is framed the same.
+  Copies is the number of sheets.
+- Border (None, Thin 3 mm, Wide 8 mm) applies to Original shape, Full page and Square; a fixed size leaves its own white space.
+- Cut marks: short corner lines (3 mm, 0.25 mm wide) in the gaps outside each print's corners. On by default when there is more
+  than one print and room for them (a gap of at least 3 mm); never on the outer 2 mm of the sheet; one toggle.
+- Remembers per printer (by its uuid) in `~/.config/printcraft/printers.toml`: paper, print size, per-sheet count, border, cut
+  marks, the colour profile per paper (and per paper type when the printer reports one), and the last printer. Not remembered:
+  crop, zoom, rotation, copies. A different loaded paper wins; the size falls back to Full page if it no longer fits.
+  Warns under 200 ppi.
 - Sends the exact page-size pixels (for example 1200x1800 for 4x6 in at 300 dpi) as a lossless PWG raster
   (or Apple URF); JPEG (quality 98) only if the printer offers nothing lossless. The job asks for
   `print-scaling=none` so nothing re-scales it.
@@ -33,10 +48,10 @@ Printer profiles must be RGB output profiles (with PCS-to-device tables) describ
 
 ## Printer profiles
 
-Put `.icc`/`.icm` files in `~/.local/share/printcraft/profiles/`. A profile is picked automatically when its file name,
-ignoring case and anything that is not a letter or digit, equals the CUPS queue name or the printer's
-make-and-model (for example `Canon_SELPHY_CP1500.icc`), or is at least four characters long and is contained in
-either (`selphy.icc`). You can also choose one by hand in the Color section.
+Choose a profile in the Profile control by its own name (its ICC description), or "None (printer's own colour)". "Add profile…"
+checks a `.icc`/`.icm` file (it must be an RGB printer profile; otherwise a plain message says why) and copies it to
+`~/.local/share/printcraft/profiles/`. The choice is remembered per printer and paper. The first time, a profile whose file name
+matches the printer's queue name or make-and-model (for example `Canon_SELPHY_CP1500.icc`) is used as the default.
 
 ## Run, theme and files
 
@@ -58,3 +73,6 @@ against CUPS's `ippeveprinter` when it is installed.
 
 EXIF orientation is not applied. Gray ICC profiles and CMYK files are not supported. Printing to a CUPS queue
 (rather than straight to the printer) is implemented but has only been tested against `ippeveprinter`.
+
+Preview speed: the preview proxy is built by averaging the photo down to about the canvas size first and colour-converting only
+those pixels; printing still converts every pixel exactly (linear-light Lanczos, error-diffusion dither).

@@ -223,12 +223,42 @@ fn bytemuck_cast_mut<T, const N: usize>(s: &mut [T]) -> &mut [[T; N]] {
 }
 
 impl Proxy {
+    /// Preview/gamut proxy: box-average the source down to about the canvas size first (display only, in source
+    /// code values), then colour-transform only those few pixels. The print path never uses this.
     pub fn new(img: &Image) -> Result<Proxy, String> {
         let s = (PROXY_EDGE as f64 / img.w.max(img.h) as f64).min(1.0);
         let (w, h) = (((img.w as f64 * s).round() as usize).max(1), ((img.h as f64 * s).round() as usize).max(1));
-        let full = Rect { x: 0.0, y: 0.0, w: img.w as f64, h: img.h as f64 };
-        let make = || source_rows(img, &ThreadContext::new());
-        Ok(Proxy { w, h, data: resample_par(&make, img.w, img.h, full, w, h)?, scale: w as f64 / img.w as f64 })
+        let mut small = vec![0u16; w * h * 3];
+        small.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+            let (y0, y1) = (y * img.h / h, ((y + 1) * img.h / h).max(y * img.h / h + 1).min(img.h));
+            let mut acc = vec![0u32; w * 3];
+            for x in 0..w {
+                let (x0, x1) = (x * img.w / w, ((x + 1) * img.w / w).max(x * img.w / w + 1).min(img.w));
+                let n = ((x1 - x0) * (y1 - y0)) as u32;
+                let a = &mut acc[x * 3..x * 3 + 3];
+                for yy in y0..y1 {
+                    for px in img.rgb[(yy * img.w + x0) * 3..(yy * img.w + x1) * 3].chunks_exact(3) {
+                        a[0] += px[0] as u32;
+                        a[1] += px[1] as u32;
+                        a[2] += px[2] as u32;
+                    }
+                }
+                for c in 0..3 {
+                    row[x * 3 + c] = ((a[c] + n / 2) / n) as u16;
+                }
+            }
+        });
+        let mut data = vec![0f32; w * h * 3];
+        let band = (w * h).div_ceil(rayon::current_num_threads() * 2).max(1);
+        data.par_chunks_mut(band * 3).zip(small.par_chunks(band * 3)).try_for_each(|(o, i)| -> Result<(), String> {
+            let ctx = ThreadContext::new();
+            let src = load_or_srgb(&ctx, img.icc.as_deref());
+            let tr: Transform<[u16; 3], [f32; 3], ThreadContext> =
+                Transform::new_flags_context(ctx.clone(), &src, PixelFormat::RGB_16, &working(&ctx), PixelFormat::RGB_FLT, Intent::RelativeColorimetric, Flags::default()).map_err(|e| e.to_string())?;
+            tr.transform_pixels(bytemuck_cast(i), bytemuck_cast_mut(o));
+            Ok(())
+        })?;
+        Ok(Proxy { w, h, data, scale: w as f64 / img.w as f64 })
     }
 }
 

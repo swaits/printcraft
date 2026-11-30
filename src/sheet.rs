@@ -1,0 +1,455 @@
+//! The exact sheet that comes out: print size, N-up grid, border and cut marks. Lengths in mm unless named `_px`.
+
+use crate::layout::{crop_rect, mm_to_px, Crop, Layout, Rect};
+
+/// Standard print sizes in inches (portrait) and their labels.
+pub const STD: [(&str, f64, f64, &str); 7] = [
+    ("2.5x3.5", 2.5, 3.5, "2.5 × 3.5 in (wallet)"),
+    ("2x3", 2.0, 3.0, "2 × 3 in"),
+    ("3.5x5", 3.5, 5.0, "3.5 × 5 in"),
+    ("4x6", 4.0, 6.0, "4 × 6 in"),
+    ("5x7", 5.0, 7.0, "5 × 7 in"),
+    ("8x10", 8.0, 10.0, "8 × 10 in"),
+    ("8.5x11", 8.5, 11.0, "8.5 × 11 in"),
+];
+
+/// Smallest scale a standard size may be shrunk to so it fits (4x6 in on a 100 x 148 mm postcard).
+const MIN_SCALE: f64 = 0.96;
+pub const MARK_LEN: f64 = 3.0;
+pub const MARK_W: f64 = 0.25;
+const MARK_OFF: f64 = 0.5;
+/// A borderless page is printed slightly past the paper: this much at every borderless edge is trimmed off.
+/// Tune after the next real print.
+pub const BORDERLESS_TRIM_MM: f64 = 2.0;
+const EDGE_KEEP: f64 = BORDERLESS_TRIM_MM;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Size {
+    Original,
+    Full,
+    Square,
+    Std(usize),
+}
+
+impl Size {
+    pub fn key(self) -> String {
+        match self {
+            Size::Original => "original".into(),
+            Size::Full => "full".into(),
+            Size::Square => "square".into(),
+            Size::Std(i) => STD[i].0.into(),
+        }
+    }
+    pub fn from_key(k: &str) -> Option<Size> {
+        match k {
+            "original" => Some(Size::Original),
+            "full" => Some(Size::Full),
+            "square" => Some(Size::Square),
+            _ => STD.iter().position(|s| s.0 == k).map(Size::Std),
+        }
+    }
+    pub fn fixed(self) -> bool {
+        matches!(self, Size::Std(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Border {
+    #[default]
+    None,
+    Thin,
+    Wide,
+}
+
+impl Border {
+    pub fn mm(self) -> f64 {
+        match self {
+            Border::None => 0.0,
+            Border::Thin => 3.0,
+            Border::Wide => 8.0,
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Border::None => "none",
+            Border::Thin => "thin",
+            Border::Wide => "wide",
+        }
+    }
+    pub fn from_key(k: &str) -> Border {
+        match k {
+            "thin" => Border::Thin,
+            "wide" => Border::Wide,
+            _ => Border::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Input {
+    /// Sheet as laid out (width, height), already turned to match the photo.
+    pub sheet: (f64, f64),
+    /// Unprintable margins l, r, t, b of that sheet (all 0 when borderless).
+    pub margins: [f64; 4],
+    pub border: Border,
+    pub size: Size,
+    pub img: (usize, usize),
+    /// Prints per sheet; `None` is as many as fit.
+    pub count: Option<usize>,
+    /// Cut marks; `None` is automatic (on when more than one print).
+    pub marks: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sheet {
+    pub size: Size,
+    pub sheet: (f64, f64),
+    pub printable: Rect,
+    pub cells: Vec<Rect>,
+    pub max_n: usize,
+    /// Cut marks that fit, as axis-aligned lines (x0, y0, x1, y1); empty when off.
+    pub marks: Vec<[f64; 4]>,
+    pub marks_on: bool,
+    /// Whether any cut mark fits at all.
+    pub marks_fit: bool,
+    /// Strips just inside borderless edges that are printed past the paper and trimmed off.
+    pub trim: Vec<Rect>,
+}
+
+/// The dimmed strips: one on each edge that has no unprintable margin (a borderless edge).
+pub fn trim_bands(sheet: (f64, f64), m: [f64; 4]) -> Vec<Rect> {
+    let t = BORDERLESS_TRIM_MM;
+    let (w, h) = sheet;
+    let mut v = Vec::new();
+    if m[0] == 0.0 {
+        v.push(Rect { x: 0.0, y: 0.0, w: t, h });
+    }
+    if m[1] == 0.0 {
+        v.push(Rect { x: w - t, y: 0.0, w: t, h });
+    }
+    if m[2] == 0.0 {
+        v.push(Rect { x: 0.0, y: 0.0, w, h: t });
+    }
+    if m[3] == 0.0 {
+        v.push(Rect { x: 0.0, y: h - t, w, h: t });
+    }
+    v
+}
+
+fn grid_for(area: &Rect, cw: f64, ch: f64) -> (usize, usize, f64) {
+    let cols = (area.w / (cw * MIN_SCALE) + 1e-9).floor() as usize;
+    let rows = (area.h / (ch * MIN_SCALE) + 1e-9).floor() as usize;
+    if cols == 0 || rows == 0 {
+        return (0, 0, 1.0);
+    }
+    let k = (area.w / (cols as f64 * cw)).min(area.h / (rows as f64 * ch)).min(1.0);
+    (cols, rows, k)
+}
+
+/// Best grid for a standard size: (cols, rows, cell width, cell height), over both orientations of the cell.
+fn best_grid(area: &Rect, w: f64, h: f64, photo_landscape: bool) -> Option<(usize, usize, f64, f64)> {
+    let opts = [(w, h), (h, w)].map(|(cw, ch)| {
+        let (c, r, k) = grid_for(area, cw, ch);
+        (c, r, cw * k, ch * k, (cw > ch) == photo_landscape)
+    });
+    opts.into_iter().filter(|o| o.0 > 0).max_by(|a, b| (a.0 * a.1, a.4).cmp(&(b.0 * b.1, b.4)).then(a.2.total_cmp(&b.2))).map(|o| (o.0, o.1, o.2, o.3))
+}
+
+fn inset(r: Rect, d: f64) -> Rect {
+    let d = d.min(r.w / 4.0).min(r.h / 4.0);
+    Rect { x: r.x + d, y: r.y + d, w: r.w - 2.0 * d, h: r.h - 2.0 * d }
+}
+
+fn printable(i: &Input) -> Rect {
+    let m = i.margins;
+    Rect { x: m[0], y: m[2], w: (i.sheet.0 - m[0] - m[1]).max(1.0), h: (i.sheet.1 - m[2] - m[3]).max(1.0) }
+}
+
+fn is_redundant(area: &Rect, cw: f64, ch: f64, n: usize) -> bool {
+    n == 1 && cw >= area.w * 0.96 && ch >= area.h * 0.96
+}
+
+/// Standard sizes that fit this sheet, with how many fit; sizes that merely equal "Full page" are left out.
+pub fn available(sheet: (f64, f64), margins: [f64; 4], img: (usize, usize)) -> Vec<(Size, usize)> {
+    let i = Input { sheet, margins, border: Border::None, size: Size::Full, img, count: None, marks: None };
+    let area = printable(&i);
+    let land = img.0 > img.1;
+    let mut v = vec![(Size::Original, 1), (Size::Full, 1), (Size::Square, 1)];
+    for (idx, s) in STD.iter().enumerate() {
+        if let Some((c, r, cw, ch)) = best_grid(&area, s.1 * 25.4, s.2 * 25.4, land) {
+            let n = c * r;
+            if !is_redundant(&area, cw, ch, n) {
+                v.push((Size::Std(idx), n));
+            }
+        }
+    }
+    v
+}
+
+pub fn label(s: Size, n: usize) -> String {
+    let base = match s {
+        Size::Original => "Original shape".to_string(),
+        Size::Full => "Full page".into(),
+        Size::Square => "Square".into(),
+        Size::Std(i) => STD[i].3.to_string(),
+    };
+    if n > 1 { format!("{base} · {n} per sheet") } else { base }
+}
+
+pub fn plan(i: &Input) -> Sheet {
+    let pr = printable(i);
+    let area = inset(pr, i.border.mm());
+    let (iw, ih) = (i.img.0 as f64, i.img.1 as f64);
+    let centered = |w: f64, h: f64| Rect { x: area.x + (area.w - w) / 2.0, y: area.y + (area.h - h) / 2.0, w, h };
+    let mut size = i.size;
+    let mut grid = None;
+    if let Size::Std(idx) = size {
+        let pr_area = pr;
+        match best_grid(&pr_area, STD[idx].1 * 25.4, STD[idx].2 * 25.4, iw > ih) {
+            Some(g) => grid = Some(g),
+            None => size = Size::Full,
+        }
+    }
+    let (cells, max_n) = match (size, grid) {
+        (Size::Std(_), Some((cols, rows, cw, ch))) => {
+            let max_n = cols * rows;
+            let n = i.count.unwrap_or(max_n).clamp(1, max_n);
+            // fewest rows/columns that still hold n prints
+            let (c, r) = (1..=cols).flat_map(|c| (1..=rows).map(move |r| (c, r))).filter(|(c, r)| c * r >= n).min_by_key(|(c, r)| (c * r, rows - r, *c)).unwrap();
+            let gy = (pr.h - r as f64 * ch) / (r as f64 + 1.0);
+            let mut cells = Vec::new();
+            for row in 0..r {
+                let m = (n - row * c).min(c);
+                let gx = (pr.w - m as f64 * cw) / (m as f64 + 1.0);
+                for col in 0..m {
+                    cells.push(Rect { x: pr.x + gx + col as f64 * (cw + gx), y: pr.y + gy + row as f64 * (ch + gy), w: cw, h: ch });
+                }
+            }
+            (cells, max_n)
+        }
+        (Size::Original, _) => {
+            let s = (area.w / iw).min(area.h / ih);
+            (vec![centered(iw * s, ih * s)], 1)
+        }
+        (Size::Square, _) => {
+            let e = area.w.min(area.h);
+            (vec![centered(e, e)], 1)
+        }
+        _ => (vec![area], 1),
+    };
+    let all = marks_for(&cells, &pr, i.sheet);
+    let marks_fit = !all.is_empty();
+    let marks_on = i.marks.unwrap_or(cells.len() > 1) && marks_fit;
+    Sheet { size, sheet: i.sheet, printable: pr, trim: trim_bands(i.sheet, i.margins), cells, max_n, marks: if marks_on { all } else { vec![] }, marks_on, marks_fit }
+}
+
+/// Short corner lines in the gaps outside each print's corners; none touches a photo or enters the outer 2 mm.
+fn marks_for(cells: &[Rect], pr: &Rect, sheet: (f64, f64)) -> Vec<[f64; 4]> {
+    let hw = MARK_W / 2.0;
+    // Marks stay inside the printable area, and out of the outer 2 mm of the sheet.
+    let lim = Rect { x: pr.x.max(EDGE_KEEP), y: pr.y.max(EDGE_KEEP), w: 0.0, h: 0.0 };
+    let (lx1, ly1) = ((pr.x + pr.w).min(sheet.0 - EDGE_KEEP), (pr.y + pr.h).min(sheet.1 - EDGE_KEEP));
+    let mut out = Vec::new();
+    for (ci, c) in cells.iter().enumerate() {
+        for (cx, sx) in [(c.x, -1.0), (c.x + c.w, 1.0)] {
+            for (cy, sy) in [(c.y, -1.0), (c.y + c.h, 1.0)] {
+                // horizontal mark, along the print's top or bottom edge line, going outward in x
+                let neighbour = cells.iter().enumerate().filter(|(j, o)| *j != ci && o.y - hw < cy + hw && cy - hw < o.y + o.h).filter_map(|(_, o)| if sx > 0.0 { (o.x >= cx - 1e-9).then_some(o.x - cx) } else { (o.x + o.w <= cx + 1e-9).then_some(cx - (o.x + o.w)) }).min_by(f64::total_cmp);
+                let edge_gap = if sx > 0.0 { sheet.0 - cx } else { cx };
+                let share = match neighbour {
+                    Some(g) => (g >= 3.0).then_some((g - 2.0 * MARK_OFF) / 2.0),
+                    None => (edge_gap >= 3.0).then_some(if sx > 0.0 { lx1 - cx } else { cx - lim.x } - MARK_OFF),
+                };
+                if let Some(l) = share.map(|l| l.min(MARK_LEN)).filter(|l| *l >= 1.0) {
+                    out.push([cx + sx * MARK_OFF, cy, cx + sx * (MARK_OFF + l), cy]);
+                }
+                // vertical mark, along the left or right edge line, going outward in y
+                let neighbour = cells.iter().enumerate().filter(|(j, o)| *j != ci && o.x - hw < cx + hw && cx - hw < o.x + o.w).filter_map(|(_, o)| if sy > 0.0 { (o.y >= cy - 1e-9).then_some(o.y - cy) } else { (o.y + o.h <= cy + 1e-9).then_some(cy - (o.y + o.h)) }).min_by(f64::total_cmp);
+                let edge_gap = if sy > 0.0 { sheet.1 - cy } else { cy };
+                let share = match neighbour {
+                    Some(g) => (g >= 3.0).then_some((g - 2.0 * MARK_OFF) / 2.0),
+                    None => (edge_gap >= 3.0).then_some(if sy > 0.0 { ly1 - cy } else { cy - lim.y } - MARK_OFF),
+                };
+                if let Some(l) = share.map(|l| l.min(MARK_LEN)).filter(|l| *l >= 1.0) {
+                    out.push([cx, cy + sy * MARK_OFF, cx, cy + sy * (MARK_OFF + l)]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Everything in page pixels at `dpi`, ready to render or to draw.
+pub struct PxSheet {
+    pub layout: Layout,
+    /// Identical-size cells; `layout.dest` is the first.
+    pub cells: Vec<(usize, usize, usize, usize)>,
+    /// Cut marks as filled rectangles (x, y, w, h).
+    pub marks: Vec<(usize, usize, usize, usize)>,
+    pub trim: Vec<(usize, usize, usize, usize)>,
+}
+
+pub fn to_px(s: &Sheet, dpi: f64, img: (usize, usize), crop: Crop) -> PxSheet {
+    let (pw, ph) = (mm_to_px(s.sheet.0, dpi), mm_to_px(s.sheet.1, dpi));
+    let p = &s.printable;
+    let printable = (mm_to_px(p.x, dpi), mm_to_px(p.y, dpi), mm_to_px(p.w, dpi).max(1), mm_to_px(p.h, dpi).max(1));
+    let (cw, ch) = (mm_to_px(s.cells[0].w, dpi).clamp(1, pw), mm_to_px(s.cells[0].h, dpi).clamp(1, ph));
+    let cells: Vec<_> = s.cells.iter().map(|c| (mm_to_px(c.x, dpi).min(pw - cw), mm_to_px(c.y, dpi).min(ph - ch), cw, ch)).collect();
+    let (iw, ih) = (img.0 as f64, img.1 as f64);
+    let src = if s.size == Size::Original { Rect { x: 0.0, y: 0.0, w: iw, h: ih } } else { crop_rect(iw, ih, cw as f64 / ch as f64, crop) };
+    let t = ((MARK_W / 25.4 * dpi).round() as usize).max(1);
+    let marks = s
+        .marks
+        .iter()
+        .map(|m| {
+            let (x0, y0, x1, y1) = (mm_to_px(m[0].min(m[2]), dpi), mm_to_px(m[1].min(m[3]), dpi), mm_to_px(m[0].max(m[2]), dpi), mm_to_px(m[1].max(m[3]), dpi));
+            if m[1] == m[3] { (x0, y0.saturating_sub(t / 2), (x1 - x0).max(1), t) } else { (x0.saturating_sub(t / 2), y0, t, (y1 - y0).max(1)) }
+        })
+        .collect();
+    let trim = s.trim.iter().map(|r| (mm_to_px(r.x, dpi), mm_to_px(r.y, dpi), mm_to_px(r.w, dpi).max(1), mm_to_px(r.h, dpi).max(1))).collect();
+    PxSheet { trim, layout: Layout { page_px: (pw, ph), dest: cells[0], src, printable }, cells, marks }
+}
+
+/// Print path: copy the rendered first print into every other cell, then draw the cut marks in black.
+pub fn compose(page: &mut [u8], px: &PxSheet) {
+    let (pw, _) = px.layout.page_px;
+    let (sx, sy, w, h) = px.cells[0];
+    for &(dx, dy, _, _) in px.cells.iter().skip(1) {
+        for y in 0..h {
+            page.copy_within(((sy + y) * pw + sx) * 3..((sy + y) * pw + sx + w) * 3, ((dy + y) * pw + dx) * 3);
+        }
+    }
+    for &(x, y, w, h) in &px.marks {
+        for yy in y..(y + h).min(px.layout.page_px.1) {
+            for xx in x..(x + w).min(pw) {
+                page[(yy * pw + xx) * 3..][..3].fill(0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(sheet: (f64, f64), size: Size, img: (usize, usize)) -> Input {
+        Input { sheet, margins: [0.0; 4], border: Border::None, size, img, count: None, marks: None }
+    }
+    fn n_of(s: Size, sheet: (f64, f64), img: (usize, usize)) -> Option<usize> {
+        available(sheet, [0.0; 4], img).into_iter().find(|a| a.0 == s).map(|a| a.1)
+    }
+    fn idx(k: &str) -> Size {
+        Size::from_key(k).unwrap()
+    }
+
+    #[test]
+    fn nup_on_selphy_postcard() {
+        for img in [(3000, 2000), (2000, 3000)] {
+            let sheet = if img.0 > img.1 { (148.0, 100.0) } else { (100.0, 148.0) };
+            assert_eq!(n_of(idx("2.5x3.5"), sheet, img), Some(2), "wallet {img:?}");
+            assert_eq!(n_of(idx("2x3"), sheet, img), Some(4), "2x3 {img:?}");
+            assert_eq!(n_of(idx("3.5x5"), sheet, img), Some(1));
+            assert_eq!(n_of(idx("5x7"), sheet, img), None, "5x7 does not fit");
+            assert_eq!(n_of(idx("4x6"), sheet, img), None, "4x6 equals the full page");
+        }
+    }
+
+    #[test]
+    fn count_can_be_lowered_and_stays_centered() {
+        let mut i = input((100.0, 148.0), idx("2x3"), (2000, 3000));
+        i.count = Some(1);
+        let s = plan(&i);
+        assert_eq!(s.cells.len(), 1);
+        assert_eq!(s.max_n, 4);
+        let c = s.cells[0];
+        assert!((c.x + c.w / 2.0 - 50.0).abs() < 1e-6 && (c.y + c.h / 2.0 - 74.0).abs() < 1e-6, "{c:?}");
+    }
+
+    fn overlaps(m: &[f64; 4], c: &Rect) -> bool {
+        let hw = MARK_W / 2.0;
+        let (x0, x1, y0, y1) = (m[0].min(m[2]) - hw, m[0].max(m[2]) + hw, m[1].min(m[3]) - hw, m[1].max(m[3]) + hw);
+        x0 < c.x + c.w && x1 > c.x && y0 < c.y + c.h && y1 > c.y
+    }
+
+    #[test]
+    fn cut_marks_never_touch_a_photo_or_the_outer_edge() {
+        for (sheet, key, img, border) in [((100.0, 148.0), "2.5x3.5", (3000, 2000), Border::None), ((100.0, 148.0), "2x3", (2000, 3000), Border::None), ((210.0, 297.0), "3.5x5", (2000, 3000), Border::None), ((100.0, 148.0), "full", (2000, 3000), Border::Wide), ((100.0, 148.0), "square", (2000, 3000), Border::Thin)] {
+            let sheet = if img.0 > img.1 { (sheet.1, sheet.0) } else { sheet };
+            let mut i = input(sheet, idx(key), img);
+            i.border = border;
+            i.marks = Some(true);
+            let s = plan(&i);
+            for m in &s.marks {
+                for c in &s.cells {
+                    assert!(!overlaps(m, c), "{key}: mark {m:?} touches {c:?}");
+                }
+                for (x, y) in [(m[0], m[1]), (m[2], m[3])] {
+                    assert!(x >= EDGE_KEEP - 1e-9 && x <= sheet.0 - EDGE_KEEP + 1e-9 && y >= EDGE_KEEP - 1e-9 && y <= sheet.1 - EDGE_KEEP + 1e-9, "{key}: {m:?} in the outer 2 mm");
+                }
+            }
+            if key == "2.5x3.5" {
+                assert!(s.marks_on && !s.marks.is_empty(), "{key}: auto-on when N>1");
+            }
+        }
+    }
+
+    #[test]
+    fn cut_marks_omitted_when_gap_under_3_mm() {
+        // Full page: no gap at all.
+        let mut i = input((100.0, 148.0), Size::Full, (2000, 3000));
+        i.marks = Some(true);
+        assert!(plan(&i).marks.is_empty());
+        // 2.5 mm border: gap under 3 mm.
+        let cells = [Rect { x: 2.5, y: 2.5, w: 95.0, h: 143.0 }];
+        assert!(marks_for(&cells, &Rect { x: 0.0, y: 0.0, w: 100.0, h: 148.0 }, (100.0, 148.0)).is_empty());
+        // two prints 2.9 mm apart: no marks between them
+        let two = [Rect { x: 10.0, y: 10.0, w: 30.0, h: 40.0 }, Rect { x: 42.9, y: 10.0, w: 30.0, h: 40.0 }];
+        let m = marks_for(&two, &Rect { x: 0.0, y: 0.0, w: 100.0, h: 148.0 }, (100.0, 148.0));
+        assert!(m.iter().all(|m| !(m[0] > 40.0 && m[2] < 42.9 && m[1] == m[3])), "{m:?}");
+    }
+
+    #[test]
+    fn trim_band_only_on_borderless_edges() {
+        let t = BORDERLESS_TRIM_MM;
+        assert_eq!(trim_bands((100.0, 148.0), [0.0; 4]).len(), 4);
+        let b = trim_bands((100.0, 148.0), [3.4, 3.4, 0.0, 3.4]);
+        assert_eq!(b, vec![Rect { x: 0.0, y: 0.0, w: 100.0, h: t }], "only the top edge is borderless");
+        assert!(trim_bands((100.0, 148.0), [3.4; 4]).is_empty());
+        // cut marks stay out of the band
+        let mut i = input((148.0, 100.0), idx("2.5x3.5"), (3000, 2000));
+        i.marks = Some(true);
+        let s = plan(&i);
+        for m in &s.marks {
+            for r in &s.trim {
+                assert!(m[0].max(m[2]) <= r.x || m[0].min(m[2]) >= r.x + r.w || m[1].max(m[3]) <= r.y || m[1].min(m[3]) >= r.y + r.h, "{m:?} in band {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn original_shape_and_fallback_to_full() {
+        let s = plan(&input((148.0, 100.0), Size::Original, (3000, 2000)));
+        let c = s.cells[0];
+        assert!((c.w / c.h - 1.5).abs() < 1e-9 && c.w <= 148.0 + 1e-9 && c.h <= 100.0 + 1e-9);
+        let s = plan(&input((100.0, 148.0), idx("8x10"), (2000, 3000)));
+        assert_eq!(s.size, Size::Full);
+    }
+
+    #[test]
+    fn compose_copies_cells_and_draws_marks() {
+        let mut i = input((100.0, 148.0), idx("2.5x3.5"), (3000, 2000));
+        i.sheet = (148.0, 100.0);
+        let s = plan(&i);
+        let px = to_px(&s, 300.0, (3000, 2000), Crop::default());
+        let (pw, ph) = px.layout.page_px;
+        let mut page = vec![255u8; pw * ph * 3];
+        let (x, y, w, h) = px.cells[0];
+        for yy in y..y + h {
+            page[(yy * pw + x) * 3..(yy * pw + x + w) * 3].fill(7);
+        }
+        compose(&mut page, &px);
+        let (x2, y2, _, _) = px.cells[1];
+        assert_eq!(page[((y2 + 3) * pw + x2 + 3) * 3], 7);
+        assert!(page.chunks(3).any(|p| p == [0, 0, 0]), "marks drawn");
+    }
+}

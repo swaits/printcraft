@@ -4,8 +4,10 @@ use crate::bench::Tm;
 use crate::color::{self, Display, Plan, Proxy};
 use crate::cups::{self, Caps, Printer};
 use crate::imgio::{self, Image};
-use crate::layout::{self, Crop, Fit, Layout, Margins, Params};
-use crate::{discover, job, theme};
+use crate::layout::{self, Crop, Margins};
+use crate::settings::{self, Store};
+use crate::sheet::{self, Border, Size};
+use crate::{discover, job, profiles, theme};
 use eframe::egui::{self, Align2, Color32, RichText, Sense, Stroke, StrokeKind};
 use lcms2::Intent;
 use std::path::{Path, PathBuf};
@@ -25,13 +27,7 @@ enum Msg {
     /// Result of a colour job: the gamut plan and/or a new display picture (dropped when superseded).
     Color { seq: u64, plan: Option<Plan>, disp: Option<(Arc<Display>, bool)> },
     Printed(Result<(i32, f64), String>),
-}
-
-#[derive(PartialEq, Clone, Copy)]
-enum Choice {
-    Auto,
-    None,
-    File(usize),
+    ProfileAdded(Result<PathBuf, String>),
 }
 
 pub struct App {
@@ -54,12 +50,19 @@ pub struct App {
     sel: Option<usize>,
     caps: Option<Result<Caps, String>>,
     media_idx: usize,
-    borderless: bool,
-    fit: Fit,
+    size: Size,
+    per_sheet: Option<usize>,
+    border: Border,
+    marks: Option<bool>,
     copies: i32,
     crop: Crop,
     profiles: Vec<(String, PathBuf)>,
-    choice: Choice,
+    prof_desc: Vec<String>,
+    /// Index into `profiles`; `None` is the printer's own colour.
+    profile: Option<usize>,
+    store: Store,
+    store_path: PathBuf,
+    prefs_dirty: bool,
     printer_icc: Option<(String, Vec<u8>)>,
     plan: Option<Plan>,
     soft_proof: bool,
@@ -121,12 +124,13 @@ impl App {
         let display_icc = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join(".config/printcraft/display.icc")).ok()).filter(|d| color::is_rgb(d));
         let mut app = App {
             tx, rx, accent, img: None, rot: 0, proxy: None, path: None, color_gen: 0, plan_dirty: false, disp_dirty: false, shown_proof: false, printers: vec![], searching: false, usb_hint: None, sel: None, caps: None, media_idx: 0,
-            borderless: true, fit: Fit::Fill, copies: 1, crop: Crop::default(), profiles: scan_profiles(&profile_dir()), choice: Choice::Auto, printer_icc: None, plan: None,
+            size: Size::Full, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], profile: None, store: Store::load(&settings::default_path()), store_path: settings::default_path(), prefs_dirty: false, printer_icc: None, plan: None,
             soft_proof: false, display_icc, tex: None, busy: None, status: String::new(),
             usb_seen: 0,
             usb_poll: std::time::Instant::now(),
             shot: std::env::var("PRINTCRAFT_SCREENSHOT").ok().map(|p| (p, 0)),
         };
+        app.rescan_profiles();
         app.refresh_printers(&cc.egui_ctx);
         if let Some(p) = arg {
             app.open(&cc.egui_ctx, Some(p));
@@ -138,7 +142,8 @@ impl App {
         self.searching = true;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let queues = cups::list_cups_queues().unwrap_or_default();
+            let mut queues = cups::list_cups_queues().unwrap_or_default();
+            queues.extend(std::env::var("PRINTCRAFT_EXTRA_URI").ok().and_then(|u| cups::probe(&u))); // developer aid: a printer at a known address
             let _ = tx.send(Msg::Printers(queues.clone()));
             ctx.request_repaint();
             let mut found = discover::probe_loopback();
@@ -243,9 +248,8 @@ impl App {
         self.caps = None;
         self.media_idx = 0;
         let p = self.printers[i].clone();
-        if self.choice == Choice::Auto {
-            self.load_profile(ctx, match_profile(&self.profiles, &p).map(Choice::File).unwrap_or(Choice::None));
-        }
+        self.store.last_printer = Some(self.key_of(&p));
+        self.prefs_dirty = true;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Caps(p.uri.clone(), cups::get_caps(&p.uri)));
@@ -253,12 +257,97 @@ impl App {
         });
     }
 
-    fn load_profile(&mut self, ctx: &egui::Context, c: Choice) {
-        self.printer_icc = match c {
-            Choice::File(i) => self.profiles.get(i).and_then(|(n, p)| std::fs::read(p).ok().map(|d| (n.clone(), d))).filter(|(_, d)| color::is_rgb(d)),
-            _ => None,
+    fn key_of(&self, p: &Printer) -> String {
+        settings::printer_key(p.uuid.as_deref(), &p.name)
+    }
+
+    fn cur_key(&self) -> Option<String> {
+        self.sel.and_then(|i| self.printers.get(i)).map(|p| self.key_of(p))
+    }
+
+    fn rescan_profiles(&mut self) {
+        self.profiles = scan_profiles(&profile_dir());
+        self.prof_desc = self.profiles.iter().map(|(_, p)| std::fs::read(p).map(|d| profiles::description(&d, p)).unwrap_or_default()).collect();
+    }
+
+    /// Key under which this paper's profile is remembered (with the paper type when the printer reports one).
+    fn paper_key(&self, typed: bool) -> Option<String> {
+        let m = self.media()?;
+        let k = format!("{}x{}", m.w, m.h);
+        let ready = self.caps_ref()?.ready == Some((m.w, m.h));
+        Some(match (typed && ready, self.caps_ref()?.ready_type.as_ref()) {
+            (true, Some(t)) => format!("{k}|{t}"),
+            _ => k,
+        })
+    }
+
+    /// Pick the profile remembered for this printer and paper; first time, the old file-name match as a default.
+    fn apply_profile_for_paper(&mut self, ctx: &egui::Context) {
+        let prefs = self.cur_key().and_then(|k| self.store.printers.get(&k)).cloned().unwrap_or_default();
+        let remembered = [self.paper_key(true), self.paper_key(false)].into_iter().flatten().find_map(|k| prefs.profiles.get(&k).cloned());
+        let idx = match remembered {
+            Some(f) if f.is_empty() => None,
+            Some(f) => self.profiles.iter().position(|(_, p)| p.file_name().is_some_and(|n| n.to_string_lossy() == f)),
+            None => self.sel.and_then(|i| self.printers.get(i)).and_then(|p| match_profile(&self.profiles, p)),
         };
+        self.set_profile(ctx, idx, false);
+    }
+
+    fn set_profile(&mut self, ctx: &egui::Context, idx: Option<usize>, remember: bool) {
+        self.profile = idx;
+        self.printer_icc = idx.and_then(|i| self.profiles.get(i)).and_then(|(n, p)| std::fs::read(p).ok().map(|d| (n.clone(), d))).filter(|(_, d)| color::is_rgb(d));
+        if remember && let (Some(k), Some(pk)) = (self.cur_key(), self.paper_key(true)) {
+            let file = idx.and_then(|i| self.profiles.get(i)).and_then(|(_, p)| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            self.store.printers.entry(k).or_default().profiles.insert(pk, file);
+            self.prefs_dirty = true;
+        }
         self.refresh_color(ctx, true, false);
+    }
+
+    /// Everything about the sheet except the profile, remembered for this printer.
+    fn remember(&mut self) {
+        let (Some(k), Some(m)) = (self.cur_key(), self.media().map(|m| format!("{}x{}", m.w, m.h))) else { return };
+        let e = self.store.printers.entry(k).or_default();
+        e.paper = Some(m);
+        e.size = Some(self.size.key());
+        e.per_sheet = self.per_sheet;
+        e.border = Some(self.border.key().into());
+        e.marks = self.marks;
+    }
+
+    /// Apply remembered choices once the printer's paper list is known; the loaded paper wins.
+    fn apply_caps(&mut self, ctx: &egui::Context) {
+        let prefs = self.cur_key().and_then(|k| self.store.printers.get(&k)).cloned().unwrap_or_default();
+        let Some(c) = self.caps_ref() else { return };
+        let by_size = |s: Option<(i32, i32)>| s.and_then(|s| c.media.iter().position(|m| (m.w, m.h) == s));
+        let remembered = prefs.paper.as_deref().and_then(|p| by_size(p.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))));
+        let loaded = by_size(c.ready).or(by_size(c.default_size));
+        self.media_idx = loaded.or(remembered).or(Some(0)).unwrap_or(0);
+        let same = remembered == Some(self.media_idx);
+        self.size = prefs.size.as_deref().and_then(Size::from_key).unwrap_or(Size::Full);
+        self.per_sheet = if same { prefs.per_sheet } else { None };
+        self.border = prefs.border.as_deref().map(Border::from_key).unwrap_or_default();
+        self.marks = prefs.marks;
+        if let Some(k) = std::env::var("PRINTCRAFT_SHOT_SIZE").ok().and_then(|k| Size::from_key(&k)) {
+            self.size = k; // developer aid for screenshots
+        }
+        self.fix_size();
+        self.apply_profile_for_paper(ctx);
+    }
+
+    /// The print size must be one that still fits this paper and photo; otherwise Full page.
+    fn fix_size(&mut self) {
+        if !self.avail().iter().any(|a| a.0 == self.size) {
+            self.size = Size::Full;
+            self.per_sheet = None;
+        }
+    }
+
+    fn avail(&self) -> Vec<(Size, usize)> {
+        match self.sheet_input() {
+            Some(i) => sheet::available(i.sheet, i.margins, i.img),
+            None => vec![(Size::Original, 1), (Size::Full, 1), (Size::Square, 1)],
+        }
     }
 
     fn upload(&mut self, ctx: &egui::Context, d: &Display) {
@@ -276,14 +365,16 @@ impl App {
                     self.printers = list;
                     self.searching = false;
                     let usb = discover::usb_ipp_devices(&discover::default_sysfs());
-                    self.usb_hint = discover::usb_hint(&usb, &self.printers);
+                    self.usb_hint = discover::install_banner(&usb, &self.printers, discover::ipp_usb_installed());
                     match keep.and_then(|u| self.printers.iter().position(|p| p.uri == u)) {
                         Some(i) => self.sel = Some(i),
                         None if !self.printers.is_empty() && self.sel.is_none() => {
                             let want = std::env::var("PRINTCRAFT_PRINTER").unwrap_or_default().to_lowercase();
+                            let last = self.store.last_printer.clone();
+                            let by_last = last.and_then(|l| self.printers.iter().position(|p| self.key_of(p) == l));
                             match self.printers.iter().position(|p| !want.is_empty() && p.name.to_lowercase().contains(&want)) {
                                 Some(i) => self.select_printer(ctx, i),
-                                None if want.is_empty() => self.select_printer(ctx, 0),
+                                None if want.is_empty() => self.select_printer(ctx, by_last.unwrap_or(0)),
                                 None => {}
                             }
                         }
@@ -292,10 +383,8 @@ impl App {
                 }
                 Msg::Caps(uri, r) => {
                     if self.sel.and_then(|i| self.printers.get(i)).is_some_and(|p| p.uri == uri) {
-                        if let Ok(c) = &r {
-                            self.media_idx = c.media.iter().position(|m| m.name.contains("4x6")).unwrap_or(0);
-                        }
                         self.caps = Some(r);
+                        self.apply_caps(ctx);
                     }
                 }
                 Msg::Loaded(r) => {
@@ -310,6 +399,7 @@ impl App {
                             self.plan = None;
                             self.shown_proof = false;
                             self.upload(ctx, &d);
+                            self.fix_size();
                             self.color_gen += 1; // drop jobs for the previous photo
                             self.refresh_color(ctx, true, false);
                             self.status.clear();
@@ -331,6 +421,16 @@ impl App {
                         }
                     }
                 }
+                Msg::ProfileAdded(r) => match r {
+                    Ok(path) => {
+                        self.rescan_profiles();
+                        let idx = self.profiles.iter().position(|(_, p)| *p == path);
+                        self.set_profile(ctx, idx, true);
+                        self.status = "Profile added.".into();
+                    }
+                    Err(e) if e.is_empty() => {}
+                    Err(e) => self.status = e,
+                },
                 Msg::Printed(r) => {
                     self.busy = None;
                     self.status = match r {
@@ -350,10 +450,6 @@ impl App {
         self.caps_ref().and_then(|c| c.media.get(self.media_idx))
     }
 
-    fn is_borderless(&self) -> bool {
-        self.borderless && self.media().is_some_and(|m| m.borderless)
-    }
-
     fn dpi(&self) -> f64 {
         self.caps_ref().map(cups::pick_dpi).unwrap_or(300) as f64
     }
@@ -364,19 +460,26 @@ impl App {
         Some(if self.rot % 2 == 1 { (i.h, i.w) } else { (i.w, i.h) })
     }
 
-    fn params(&self, dpi: f64) -> Option<Params> {
-        let (m, img) = (self.media()?, self.dims()?);
+    fn landscape(&self) -> bool {
+        self.dims().is_some_and(|d| d.0 > d.1)
+    }
+
+    /// The sheet as it will come out: turned to suit the photo; borderless whenever the printer offers it.
+    fn sheet_input(&self) -> Option<sheet::Input> {
+        let m = self.media()?;
         let mm = |v: i32| v as f64 / 100.0;
-        Some(Params {
-            paper_mm: (mm(m.w), mm(m.h)),
-            landscape: img.0 > img.1,
-            borderless: self.is_borderless(),
-            margins: Margins { l: mm(m.margins[0]), r: mm(m.margins[1]), t: mm(m.margins[2]), b: mm(m.margins[3]) },
-            dpi,
-            fit: self.fit,
-            img,
-            crop: self.crop,
-        })
+        let land = self.landscape();
+        let sheet = if land { (mm(m.h), mm(m.w)) } else { (mm(m.w), mm(m.h)) };
+        let mg = if m.borderless { Margins::default() } else { layout::page_margins(Margins { l: mm(m.margins[0]), r: mm(m.margins[1]), t: mm(m.margins[2]), b: mm(m.margins[3]) }, land) };
+        Some(sheet::Input { sheet, margins: [mg.l, mg.r, mg.t, mg.b], border: self.border, size: self.size, img: self.dims().unwrap_or((2, 3)), count: self.per_sheet, marks: self.marks })
+    }
+
+    fn plan_sheet(&self) -> Option<sheet::Sheet> {
+        Some(sheet::plan(&self.sheet_input()?))
+    }
+
+    fn px_sheet(&self, dpi: f64) -> Option<sheet::PxSheet> {
+        Some(sheet::to_px(&self.plan_sheet()?, dpi, self.dims()?, self.crop))
     }
 
     fn intent(&self) -> Intent {
@@ -384,8 +487,8 @@ impl App {
     }
 
     fn print(&mut self, ctx: &egui::Context) {
-        let (Some(img), Some(pr), Some(caps), Some(media), Some(params)) =
-            (self.img.clone(), self.sel.and_then(|i| self.printers.get(i)).cloned(), self.caps_ref().cloned(), self.media().cloned(), self.params(self.dpi()))
+        let (Some(img), Some(pr), Some(caps), Some(media), Some(px)) =
+            (self.img.clone(), self.sel.and_then(|i| self.printers.get(i)).cloned(), self.caps_ref().cloned(), self.media().cloned(), self.px_sheet(self.dpi()))
         else {
             return;
         };
@@ -393,14 +496,14 @@ impl App {
             self.status = "This printer accepts none of PWG raster, URF or JPEG.".into();
             return;
         };
-        let (icc, intent, borderless, copies, dpi) = (self.printer_icc.as_ref().map(|(_, d)| d.clone()), self.intent(), self.is_borderless(), self.copies, params.dpi as u32);
+        let (icc, intent, borderless, copies, dpi, landscape) = (self.printer_icc.as_ref().map(|(_, d)| d.clone()), self.intent(), media.borderless, self.copies, self.dpi() as u32, self.landscape());
         let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
         self.busy = Some("Preparing print…".into());
         let rot = self.rot;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let t = Tm::start("print");
-            let lay = layout::layout(&params);
+            let lay = px.layout.clone();
             let mut img = img;
             for _ in 0..rot {
                 img = Arc::new(img.rotate_cw());
@@ -408,9 +511,10 @@ impl App {
             t.lap("  rotate full image");
             let started = std::time::Instant::now();
             let r = color::render_page(&img, &lay, icc.as_deref(), intent)
-                .and_then(|page| {
+                .and_then(|mut page| {
+                    sheet::compose(&mut page, &px);
                     t.lap("  render page (colour, resample, dither)");
-                    job::make_document(&page, lay.page_px.0, lay.page_px.1, params.landscape, dpi, &media, format)
+                    job::make_document(&page, lay.page_px.0, lay.page_px.1, landscape, dpi, &media, format)
                 })
                 .and_then(|data| {
                     t.lap("  encode document");
@@ -423,10 +527,10 @@ impl App {
         });
     }
 
-    fn preview_layout(&self) -> Option<Layout> {
-        let full = layout::layout(&self.params(self.dpi())?);
-        let s = PREVIEW_EDGE / full.page_px.0.max(full.page_px.1) as f64;
-        Some(layout::layout(&self.params(self.dpi() * s)?))
+    fn preview_sheet(&self) -> Option<sheet::PxSheet> {
+        let sh = self.plan_sheet()?;
+        let full = (sh.sheet.0.max(sh.sheet.1) / 25.4 * self.dpi()).max(1.0);
+        Some(sheet::to_px(&sh, self.dpi() * PREVIEW_EDGE / full, self.dims()?, self.crop))
     }
 
     // ---------------------------------------------------------------- UI
@@ -447,8 +551,12 @@ impl App {
             ui.spacing_mut().item_spacing.y = 8.0;
             self.section_photo(ui, &ctx);
             self.section_printer(ui, &ctx);
-            self.section_page(ui, &ctx);
+            self.section_paper(ui, &ctx);
+            self.section_size(ui);
+            self.section_border(ui);
+            self.section_marks(ui);
             self.section_color(ui);
+            self.section_copies(ui);
         });
     }
 
@@ -494,28 +602,64 @@ impl App {
         }
     }
 
-    fn section_page(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    fn section_paper(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.separator();
-        ui.label(RichText::new("Page").strong());
-        let names: Vec<(String, bool)> = self.caps_ref().map(|c| c.media.iter().map(|m| (cups::paper_label(&m.name, m.w, m.h), m.borderless)).collect()).unwrap_or_default();
-        let cur = names.get(self.media_idx).map(|n| n.0.clone()).unwrap_or_else(|| "–".into());
+        ui.label(RichText::new("Paper").strong());
+        let names: Vec<String> = self.caps_ref().map(|c| c.media.iter().map(|m| m.label.clone()).collect()).unwrap_or_default();
+        let cur = names.get(self.media_idx).cloned().unwrap_or_else(|| "–".into());
+        let before = self.media_idx;
         egui::ComboBox::from_id_salt("media").width(SIDEBAR - 24.0).selected_text(cur).show_ui(ui, |ui| {
-            for (i, (n, _)) in names.iter().enumerate() {
+            for (i, n) in names.iter().enumerate() {
                 ui.selectable_value(&mut self.media_idx, i, n);
             }
         });
-        let can = self.media().is_some_and(|m| m.borderless);
-        let label = if can || self.media().is_none() { "Borderless" } else { "Borderless (not offered for this paper)" };
-        ui.add_enabled(can, egui::Checkbox::new(&mut self.borderless, label));
-        ui.horizontal(|ui| {
-            for (f, n) in [(Fit::Fit, "Fit"), (Fit::Fill, "Fill"), (Fit::Border, "Border")] {
-                ui.selectable_value(&mut self.fit, f, n);
+        if self.media_idx != before {
+            self.per_sheet = None;
+            self.fix_size();
+            self.apply_profile_for_paper(ctx);
+            self.prefs_dirty = true;
+        }
+        let kind = match (self.caps_ref(), self.media()) {
+            (Some(c), Some(m)) if c.ready == Some((m.w, m.h)) => c.ready_type.clone().map(|t| format!("Paper type: {t}")),
+            _ => None,
+        };
+        let loaded = match (self.caps_ref(), self.media()) {
+            (Some(c), Some(m)) if c.ready.is_some() && c.ready != Some((m.w, m.h)) => "Not the paper in the printer now".to_string(),
+            _ => kind.unwrap_or_default(),
+        };
+        fixed(ui, 16.0, egui::Label::new(RichText::new(loaded).weak().small()).truncate());
+    }
+
+    fn section_size(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.label(RichText::new("Print size").strong());
+        self.fix_size();
+        let avail = self.avail();
+        let cur = avail.iter().find(|a| a.0 == self.size).map(|a| sheet::label(a.0, a.1)).unwrap_or_default();
+        let before = self.size;
+        egui::ComboBox::from_id_salt("size").width(SIDEBAR - 24.0).selected_text(cur).show_ui(ui, |ui| {
+            for (s, n) in &avail {
+                ui.selectable_value(&mut self.size, *s, sheet::label(*s, *n));
             }
         });
+        if self.size != before {
+            self.per_sheet = None;
+            self.prefs_dirty = true;
+        }
+        let max_n = self.plan_sheet().map(|s| s.max_n).unwrap_or(1);
         ui.horizontal(|ui| {
-            ui.label("Copies");
-            ui.add(egui::DragValue::new(&mut self.copies).range(1..=99));
-            ui.add_enabled_ui(self.fit != Fit::Fit, |ui| {
+            ui.add_enabled_ui(max_n > 1, |ui| {
+                ui.label("Per sheet");
+                let mut n = self.per_sheet.unwrap_or(max_n).clamp(1, max_n);
+                if ui.add(egui::DragValue::new(&mut n).range(1..=max_n)).changed() {
+                    self.per_sheet = (n < max_n).then_some(n);
+                    self.prefs_dirty = true;
+                }
+                ui.label(RichText::new(if max_n > 1 { format!("up to {max_n}") } else { "one print".into() }).weak());
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(self.size != Size::Original, |ui| {
                 ui.label("Zoom");
                 ui.add(egui::Slider::new(&mut self.crop.zoom, 1.0..=8.0).logarithmic(true).show_value(false));
                 if ui.button("Reset").clicked() {
@@ -523,7 +667,7 @@ impl App {
                 }
             });
         });
-        let ppi = self.params(self.dpi()).map(|p| layout::effective_ppi(&layout::layout(&p), p.dpi));
+        let ppi = self.px_sheet(self.dpi()).map(|p| layout::effective_ppi(&p.layout, self.dpi()));
         let (txt, col) = match ppi {
             Some(p) if p < LOW_PPI => (format!("{p:.0} ppi at this size: low, the print may look soft"), Color32::from_rgb(230, 150, 70)),
             Some(p) => (format!("{p:.0} ppi at this size"), ui.visuals().text_color()),
@@ -532,28 +676,71 @@ impl App {
         fixed(ui, 18.0, egui::Label::new(RichText::new(txt).color(col)).truncate());
     }
 
+    fn section_border(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.label(RichText::new("Border").strong());
+        let fixed_size = self.size.fixed();
+        ui.add_enabled_ui(!fixed_size, |ui| {
+            ui.horizontal(|ui| {
+                for (b, n) in [(Border::None, "None"), (Border::Thin, "Thin"), (Border::Wide, "Wide")] {
+                    if ui.selectable_value(&mut self.border, b, n).changed() {
+                        self.prefs_dirty = true;
+                    }
+                }
+            });
+        });
+        let note = if fixed_size { "A set print size leaves its own white space." } else { "" };
+        fixed(ui, 16.0, egui::Label::new(RichText::new(note).weak().small()).truncate());
+    }
+
+    fn section_marks(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        let s = self.plan_sheet();
+        let mut on = s.as_ref().is_some_and(|s| s.marks_on);
+        let asked = self.marks.unwrap_or(s.as_ref().is_some_and(|s| s.cells.len() > 1));
+        if ui.checkbox(&mut on, "Cut marks").changed() {
+            self.marks = Some(on);
+            self.prefs_dirty = true;
+        }
+        let note = if asked && s.as_ref().is_some_and(|s| !s.marks_fit) { "No room for cut marks at this size." } else { "" };
+        fixed(ui, 16.0, egui::Label::new(RichText::new(note).weak().small()).truncate());
+    }
+
     fn section_color(&mut self, ui: &mut egui::Ui) {
         ui.separator();
-        ui.label(RichText::new("Color").strong());
-        let sel_name = match self.choice {
-            Choice::Auto => format!("Automatic ({})", self.printer_icc.as_ref().map(|(n, _)| n.as_str()).unwrap_or("none matched")),
-            Choice::None => "No profile (driver color)".into(),
-            Choice::File(i) => self.profiles.get(i).map(|p| p.0.clone()).unwrap_or_default(),
-        };
-        let before = self.choice;
+        ui.label(RichText::new("Profile").strong());
+        let none = "None (printer's own colour)";
+        let sel_name = self.profile.and_then(|i| self.prof_desc.get(i).cloned()).unwrap_or_else(|| none.into());
+        let mut pick: Option<Option<usize>> = None;
+        let mut add = false;
         egui::ComboBox::from_id_salt("profile").width(SIDEBAR - 24.0).selected_text(sel_name).show_ui(ui, |ui| {
-            ui.selectable_value(&mut self.choice, Choice::Auto, "Automatic");
-            ui.selectable_value(&mut self.choice, Choice::None, "No profile (driver color)");
-            for (i, (n, _)) in self.profiles.iter().enumerate() {
-                ui.selectable_value(&mut self.choice, Choice::File(i), n);
+            if ui.selectable_label(self.profile.is_none(), none).clicked() {
+                pick = Some(None);
+            }
+            for (i, d) in self.prof_desc.iter().enumerate() {
+                if ui.selectable_label(self.profile == Some(i), d).clicked() {
+                    pick = Some(Some(i));
+                }
+            }
+            ui.separator();
+            if ui.selectable_label(false, "Add profile…").clicked() {
+                add = true;
             }
         });
-        if self.choice != before {
-            let c = match self.choice {
-                Choice::Auto => self.sel.and_then(|i| self.printers.get(i)).and_then(|p| match_profile(&self.profiles, p)).map(Choice::File).unwrap_or(Choice::None),
-                c => c,
-            };
-            self.load_profile(&ui.ctx().clone(), c);
+        let ctx = ui.ctx().clone();
+        if let Some(p) = pick {
+            self.set_profile(&ctx, p, true);
+        }
+        if add {
+            let (tx, c2) = (self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let r = match rfd::FileDialog::new().add_filter("Colour profiles", &["icc", "icm"]).pick_file() {
+                    Some(f) => profiles::add(&f, &profile_dir()),
+                    None => Err(String::new()),
+                };
+                let _ = tx.send(Msg::ProfileAdded(r));
+                c2.request_repaint();
+            });
         }
         let src = match self.img.as_ref().and_then(|i| i.icc.as_ref()) {
             Some(d) => format!("Photo: {}", color::profile_description(d).unwrap_or_else(|| "embedded profile".into())),
@@ -576,10 +763,19 @@ impl App {
         }
     }
 
+    fn section_copies(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Copies").strong());
+            ui.add(egui::DragValue::new(&mut self.copies).range(1..=99));
+            ui.label(RichText::new("sheets").weak());
+        });
+    }
+
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_rect_before_wrap();
         let ctx = ui.ctx().clone();
-        let Some(lay) = self.preview_layout() else {
+        let Some(px) = self.preview_sheet() else {
             if self.busy.is_some() {
                 egui::Spinner::new().size(28.0).paint_at(ui, egui::Rect::from_center_size(avail.center() - egui::vec2(0.0, 30.0), egui::vec2(28.0, 28.0)));
                 ui.ctx().request_repaint();
@@ -587,6 +783,7 @@ impl App {
             ui.painter().text(avail.center(), Align2::CENTER_CENTER, if self.busy.is_some() { "Working…" } else { "Open a photo (or drop one here) and choose a printer" }, egui::FontId::proportional(16.0), ui.visuals().weak_text_color());
             return;
         };
+        let lay = px.layout.clone();
         let frame_t = Tm::start("frame");
         let (pw, ph) = (lay.page_px.0 as f32, lay.page_px.1 as f32);
         let s = ((avail.width() - 48.0) / pw).min((avail.height() - 48.0) / ph).max(0.05);
@@ -596,34 +793,62 @@ impl App {
         p.rect_filled(page.translate(egui::vec2(0.0, 4.0)).expand(2.0), 4.0, Color32::from_black_alpha(90));
         p.rect_filled(page, 0.0, Color32::WHITE);
         let to_screen = |x: usize, y: usize, w: usize, h: usize| egui::Rect::from_min_size(page.min + egui::vec2(x as f32, y as f32) * s, egui::vec2(w as f32, h as f32) * s);
-        let (px, py, pwid, phei) = lay.printable;
-        if !self.is_borderless() {
-            p.rect_stroke(to_screen(px, py, pwid, phei), 0.0, Stroke::new(1.0, Color32::from_gray(150)), StrokeKind::Inside);
+        let (px0, py0, pwid, phei) = lay.printable;
+        if px0 > 0 || py0 > 0 || pwid < lay.page_px.0 || phei < lay.page_px.1 {
+            // The printer cannot print on the grey edge.
+            let grey = Color32::from_gray(222);
+            let pr = to_screen(px0, py0, pwid, phei);
+            for r in [egui::Rect::from_min_max(page.min, egui::pos2(page.max.x, pr.top())), egui::Rect::from_min_max(egui::pos2(page.min.x, pr.bottom()), page.max), egui::Rect::from_min_max(egui::pos2(page.min.x, pr.top()), egui::pos2(pr.left(), pr.bottom())), egui::Rect::from_min_max(egui::pos2(pr.right(), pr.top()), egui::pos2(page.max.x, pr.bottom()))] {
+                p.rect_filled(r, 0.0, grey);
+            }
         }
-        let (dx, dy, dw, dh) = lay.dest;
-        let frame = to_screen(dx, dy, dw, dh);
+        let frames: Vec<egui::Rect> = px.cells.iter().map(|&(x, y, w, h)| to_screen(x, y, w, h)).collect();
         if let (Some(t), Some((iw, ih))) = (&self.tex, self.dims()) {
             // The photo is the cached display picture; crop, zoom and rotation are only texture coordinates.
-            let s = lay.src;
-            let (u0, v0, u1, v1) = ((s.x / iw as f64) as f32, (s.y / ih as f64) as f32, ((s.x + s.w) / iw as f64) as f32, ((s.y + s.h) / ih as f64) as f32);
-            let mut mesh = egui::Mesh::with_texture(t.id());
-            for (pos, (u, v)) in [(frame.left_top(), (u0, v0)), (frame.right_top(), (u1, v0)), (frame.right_bottom(), (u1, v1)), (frame.left_bottom(), (u0, v1))] {
-                let (u, v) = (0..self.rot).fold((u, v), |(u, v), _| (v, 1.0 - u));
-                mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::pos2(u, v), color: Color32::WHITE });
-            }
-            mesh.indices.extend([0, 1, 2, 0, 2, 3]);
-            p.add(egui::Shape::mesh(mesh));
-        }
-        p.rect_stroke(frame, 0.0, Stroke::new(2.0, self.accent), StrokeKind::Inside);
-        if self.fit != Fit::Fit && resp.dragged() {
-            for k in 1..3 {
-                let f = k as f32 / 3.0;
-                let c = Color32::from_white_alpha(70);
-                p.line_segment([egui::pos2(frame.left() + frame.width() * f, frame.top()), egui::pos2(frame.left() + frame.width() * f, frame.bottom())], Stroke::new(1.0, c));
-                p.line_segment([egui::pos2(frame.left(), frame.top() + frame.height() * f), egui::pos2(frame.right(), frame.top() + frame.height() * f)], Stroke::new(1.0, c));
+            let sr = lay.src;
+            let (u0, v0, u1, v1) = ((sr.x / iw as f64) as f32, (sr.y / ih as f64) as f32, ((sr.x + sr.w) / iw as f64) as f32, ((sr.y + sr.h) / ih as f64) as f32);
+            for frame in &frames {
+                let mut mesh = egui::Mesh::with_texture(t.id());
+                for (pos, (u, v)) in [(frame.left_top(), (u0, v0)), (frame.right_top(), (u1, v0)), (frame.right_bottom(), (u1, v1)), (frame.left_bottom(), (u0, v1))] {
+                    let (u, v) = (0..self.rot).fold((u, v), |(u, v), _| (v, 1.0 - u));
+                    mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::pos2(u, v), color: Color32::WHITE });
+                }
+                mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+                p.add(egui::Shape::mesh(mesh));
             }
         }
-        if self.fit != Fit::Fit {
+        let mut in_band = false;
+        for &(x, y, w, h) in &px.trim {
+            let r = to_screen(x, y, w, h);
+            p.rect_filled(r, 0.0, Color32::from_black_alpha(120));
+            in_band |= resp.hover_pos().is_some_and(|h| r.contains(h));
+        }
+        if in_band {
+            resp.clone().on_hover_text("A thin strip at the edge is printed past the paper and trimmed off.");
+        }
+        for &(x, y, w, h) in &px.marks {
+            let r = to_screen(x, y, w, h);
+            p.rect_filled(egui::Rect::from_center_size(r.center(), r.size().max(egui::vec2(1.0, 1.0))), 0.0, Color32::BLACK);
+        }
+        let hover = resp.hover_pos();
+        let cell = hover.and_then(|h| frames.iter().position(|f| f.contains(h))).unwrap_or(0);
+        let frame = frames[0];
+        let dw = lay.dest.2;
+        for f in &frames {
+            p.rect_stroke(*f, 0.0, Stroke::new(if frames.len() > 1 { 1.0 } else { 2.0 }, self.accent), StrokeKind::Inside);
+        }
+        let can_crop = self.size != Size::Original;
+        if can_crop && resp.dragged() {
+            for f in &frames {
+                for k in 1..3 {
+                    let fr = k as f32 / 3.0;
+                    let c = Color32::from_white_alpha(70);
+                    p.line_segment([egui::pos2(f.left() + f.width() * fr, f.top()), egui::pos2(f.left() + f.width() * fr, f.bottom())], Stroke::new(1.0, c));
+                    p.line_segment([egui::pos2(f.left(), f.top() + f.height() * fr), egui::pos2(f.right(), f.top() + f.height() * fr)], Stroke::new(1.0, c));
+                }
+            }
+        }
+        if can_crop {
             let img = self.dims().map(|(w, h)| (w as f64, h as f64)).unwrap_or((1.0, 1.0));
             let k = lay.src.w / dw as f64 / s as f64; // source px per screen px
             if resp.dragged() {
@@ -633,7 +858,8 @@ impl App {
             }
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if resp.hovered() && scroll != 0.0 {
-                let (u, v) = resp.hover_pos().map(|h| (((h.x - frame.left()) / frame.width()).clamp(0.0, 1.0) as f64, ((h.y - frame.top()) / frame.height()).clamp(0.0, 1.0) as f64)).unwrap_or((0.5, 0.5));
+                let f = frames[cell];
+                let (u, v) = resp.hover_pos().map(|h| (((h.x - f.left()) / f.width()).clamp(0.0, 1.0) as f64, ((h.y - f.top()) / f.height()).clamp(0.0, 1.0) as f64)).unwrap_or((0.5, 0.5));
                 let old = lay.src;
                 let old_zoom = self.crop.zoom;
                 let z2 = (old_zoom * (scroll as f64 * 0.003).exp()).clamp(1.0, 8.0);
@@ -647,6 +873,7 @@ impl App {
                 ctx.set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
             }
         }
+        let _ = frame;
         if self.busy.is_some() {
             egui::Spinner::new().paint_at(ui, egui::Rect::from_min_size(avail.left_top() + egui::vec2(12.0, 12.0), egui::vec2(20.0, 20.0)));
             ctx.request_repaint();
@@ -694,6 +921,11 @@ impl eframe::App for App {
         }
         self.screenshot_if_asked(&ctx);
         self.watch_usb(&ctx);
+        if self.prefs_dirty {
+            self.prefs_dirty = false;
+            self.remember();
+            let _ = self.store.save(&self.store_path);
+        }
         egui::Panel::right("sidebar").exact_size(SIDEBAR).resizable(false).show(ui, |ui| self.sidebar(ui));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(ui.visuals().extreme_bg_color)).show(ui, |ui| self.canvas(ui));
     }

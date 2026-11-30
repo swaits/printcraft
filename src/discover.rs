@@ -116,6 +116,17 @@ pub fn usb_hint(usb: &[UsbIpp], printers: &[Printer]) -> Option<String> {
     ))
 }
 
+/// True when the `ipp-usb` program is installed: an executable on PATH or its systemd unit.
+pub fn ipp_usb_installed() -> bool {
+    let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("ipp-usb").is_file()));
+    on_path || ["/usr/lib/systemd/system/ipp-usb.service", "/lib/systemd/system/ipp-usb.service"].iter().any(|u| Path::new(u).exists())
+}
+
+/// The install banner is about a missing program: only when a USB IPP printer is attached and ipp-usb is not installed.
+pub fn install_banner(usb: &[UsbIpp], printers: &[Printer], installed: bool) -> Option<String> {
+    if installed || usb.is_empty() { None } else { usb_hint(usb, printers) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +160,14 @@ mod tests {
         let lo = Printer { uri: "http://127.0.0.1:60000/ipp/print".into(), ..Default::default() };
         assert!(usb_hint(&found, &[lo]).is_none());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn banner_only_when_attached_and_ipp_usb_missing() {
+        let usb = vec![UsbIpp { product: "SELPHY CP1500".into() }];
+        assert!(install_banner(&usb, &[], false).is_some(), "attached + missing");
+        assert!(install_banner(&usb, &[], true).is_none(), "attached + installed");
+        assert!(install_banner(&[], &[], false).is_none(), "none attached");
     }
 
     #[test]

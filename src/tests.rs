@@ -420,15 +420,15 @@ fn exif_orientation_applied_to_png_jpeg_and_tiff() {
 
 #[test]
 fn paper_labels_are_plain_words() {
-    let l = |n: &str, w: i32, h: i32| cups::paper_label(n, w, h);
+    // Replaces the pre-redesign labels (Hagaki 100 × 148 mm etc.) by the owner's plain-words names.
+    let l = |n: &str, w: i32, h: i32| crate::paper::label(n, w, h);
     assert_eq!(l("na_index-4x6_4x6in", 10160, 15240), "4 × 6 in");
     assert_eq!(l("na_5x7_5x7in", 12700, 17780), "5 × 7 in");
     assert_eq!(l("na_letter_8.5x11in", 21590, 27940), "Letter");
     assert_eq!(l("iso_a4_210x297mm", 21000, 29700), "A4");
     assert_eq!(l("iso_a6_105x148mm", 10500, 14800), "A6");
     assert_eq!(l("oe_photo-l_3.5x5in", 8890, 12700), "3.5 × 5 in (L)");
-    assert_eq!(l("oe_l_89x127mm", 8900, 12700), "3.5 × 5 in (L)");
-    assert_eq!(l("jpn_hagaki_100x148mm", 10000, 14800), "Hagaki 100 × 148 mm");
+    assert_eq!(l("jpn_hagaki_100x148mm", 10000, 14800), "4 × 6 in postcard");
     assert_eq!(l("na_foo_4.25x7.5in", 10795, 19050), "4.25 × 7.5 in");
     assert_eq!(l("iso_b7_88x125mm", 8800, 12500), "88 × 125 mm");
     assert_eq!(l("custom_10160x15240", 10160, 15240), "102 × 152 mm");

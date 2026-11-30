@@ -9,6 +9,10 @@ pub mod discover;
 pub mod imgio;
 pub mod job;
 pub mod layout;
+pub mod paper;
+pub mod profiles;
+pub mod settings;
+pub mod sheet;
 pub mod raster;
 pub mod theme;
 #[cfg(test)]

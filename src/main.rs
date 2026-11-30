@@ -29,12 +29,13 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let arg = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    let (ww, wh) = std::env::var("PRINTCRAFT_WINDOW").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))).unwrap_or((1280.0, 820.0));
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("PrintCraft")
             .with_app_id("printcraft")
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([760.0, 560.0])
+            .with_inner_size([ww, wh])
+            .with_min_inner_size([ww.min(760.0), wh.min(560.0)])
             .with_drag_and_drop(true),
         ..Default::default()
     };
