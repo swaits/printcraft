@@ -1036,6 +1036,14 @@ impl App {
                 }
             });
         });
+        let mismatch = self.profile.and_then(|i| self.prof_desc.get(i)).zip(self.sel.and_then(|i| self.printers.get(i))).and_then(|(d, p)| {
+            let stem = self.profile.and_then(|i| self.profiles.get(i)).map(|(s, _)| s.as_str()).unwrap_or("");
+            profiles::mismatch_note(&format!("{d} {stem}"), &format!("{} {} {}", p.make_model, p.info, p.name))
+        });
+        if let Some(m) = &mismatch {
+            ui.add_space(-6.0);
+            style::note(ui, m, style::WARN, 16.0, false);
+        }
         let ctx = ui.ctx().clone();
         if let Some(p) = pick {
             self.set_profile(&ctx, p, true);

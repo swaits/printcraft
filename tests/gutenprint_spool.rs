@@ -88,3 +88,44 @@ fn pwg_page_reaches_the_spool_one_to_one() {
     let inked = (0..W * H).filter(|i| (0..3).any(|p| s[32 + p * W * H + i] != 0)).count();
     assert_eq!(inked, 2 * W + 2 * (H - 2) + 1, "no other pixel is touched: the frame, plus the one marker that sits inside it");
 }
+
+/// The options PrintCraft sends for the real SELPHY queue, as `cupsfilter -o` strings.
+fn job_options() -> Vec<String> {
+    let ppd = String::from_utf8_lossy(&std::fs::read(PPD).unwrap()).into_owned();
+    let caps = printcraft::canvas::caps_from_ppd(&ppd).unwrap();
+    let media = &caps.media[0];
+    let job = printcraft::cups::Job { printer_uri: "http://localhost:631/printers/Canon_SELPHY_CP1500", caps: &caps, media, borderless: true, copies: 1, dpi: 300, format: "image/pwg-raster", data: vec![], name: "t" };
+    let attrs = printcraft::cups::job_attributes(&job).unwrap();
+    attrs.iter().filter(|a| a.name().starts_with("Stp")).map(|a| format!("{}={}", a.name(), a.value())).collect()
+}
+
+/// With the options PrintCraft sends, the driver's output is the page's pixels inverted (planes = 255 - RGB): it adds no curve of its own.
+#[test]
+fn driver_passes_pixels_through_with_the_options_printcraft_sends() {
+    if !have_filter() {
+        eprintln!("skipped: cupsfilter or the Gutenprint filter is not installed");
+        return;
+    }
+    let opts = job_options();
+    for want in ["StpBorderless=True", "StpColorCorrection=Raw", "StpLegacyDyesubGamma=False"] {
+        assert!(opts.iter().any(|o| o == want), "{opts:?} lacks {want}");
+    }
+    let mut page = vec![0u8; W * H * 3];
+    for y in 0..H {
+        for x in 0..W {
+            page[(y * W + x) * 3..][..3].copy_from_slice(&[(x * 255 / (W - 1)) as u8, (y * 255 / (H - 1)) as u8, ((x / 5 + y / 7) % 256) as u8]);
+        }
+    }
+    let doc = printcraft::raster::pwg_raster(&page, W, H, 300, (300, 449), "Postcard", "photographic");
+    let mut all: Vec<&str> = opts.iter().map(String::as_str).collect();
+    all.extend(["PageSize=Postcard", "print-scaling=none"]);
+    let s = spool(&doc, "pwg", &all);
+    assert_eq!(s.len(), 32 + 3 * W * H);
+    let mut worst = 0i32;
+    for i in 0..W * H {
+        for c in 0..3 {
+            worst = worst.max((s[32 + c * W * H + i] as i32 - (255 - page[i * 3 + c] as i32)).abs());
+        }
+    }
+    assert_eq!(worst, 0, "largest difference between the driver's planes and 255 - RGB, with options {all:?}");
+}
