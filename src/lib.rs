@@ -7,6 +7,7 @@ pub mod canvas;
 pub mod color;
 pub mod cups;
 pub mod discover;
+pub mod display;
 pub mod imgio;
 pub mod job;
 pub mod layout;

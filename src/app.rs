@@ -145,7 +145,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, arg: Option<PathBuf>) -> App {
         style::install(&cc.egui_ctx);
         let (tx, rx) = channel();
-        let display_icc = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join(".config/printcraft/display.icc")).ok()).filter(|d| color::is_rgb(d));
+        let display_icc = crate::display::resolve();
         let mut app = App {
             tx, rx, img: None, rot: 0, proxy: None, path: None, color_gen: 0, plan_dirty: false, disp_dirty: false, shown_proof: false, printers: vec![], searching: false, usb_hint: None, sel: None, caps: None, media_idx: 0,
             size: Size::Full, whole: false, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], profile: None, store: Store::load(&settings::default_path()), store_path: settings::default_path(), prefs_dirty: false, user_picked: false, calib_open: false, calib_edit: [0.0; 4], calib_bleed: settings::Calibration::BLEED_MM, shot_calib: std::env::var_os("PRINTCRAFT_SHOT_CALIB").is_some(), printer_icc: None, plan: None,
