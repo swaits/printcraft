@@ -174,7 +174,11 @@ fn uri(s: &str) -> Result<Uri, String> {
 }
 
 fn client(u: &str) -> Result<IppClient, String> {
-    Ok(IppClient::builder(uri(u)?).request_timeout(Duration::from_secs(120)).build())
+    client_with(u, Duration::from_secs(120))
+}
+
+fn client_with(u: &str, timeout: Duration) -> Result<IppClient, String> {
+    Ok(IppClient::builder(uri(u)?).request_timeout(timeout).build())
 }
 
 /// Get-Printer-Attributes for everything the app reads (media-col-database must be asked for by name).
@@ -195,8 +199,13 @@ pub fn fetch_attributes(printer_uri: &str) -> Result<IppRequestResponse, String>
 
 /// Ask one IPP endpoint who it is (name, make and model, uuid); `None` when nothing IPP answers.
 pub fn probe(printer_uri: &str) -> Option<Printer> {
+    probe_with(printer_uri, Duration::from_secs(120))
+}
+
+/// `probe` with a whole-request timeout.
+pub fn probe_with(printer_uri: &str, timeout: Duration) -> Option<Printer> {
     let op = IppOperationBuilder::get_printer_attributes(uri(printer_uri).ok()?).attributes(["printer-name", "printer-make-and-model", "printer-uuid"]).build().ok()?;
-    let resp = client(printer_uri).ok()?.send(op).ok()?;
+    let resp = client_with(printer_uri, timeout).ok()?.send(op).ok()?;
     if !resp.header().status_code().is_success() {
         return None;
     }

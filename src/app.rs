@@ -146,11 +146,23 @@ impl App {
             queues.extend(std::env::var("PRINTCRAFT_EXTRA_URI").ok().and_then(|u| cups::probe(&u))); // developer aid: a printer at a known address
             let _ = tx.send(Msg::Printers(queues.clone()));
             ctx.request_repaint();
-            let mut found = discover::probe_loopback();
-            found.extend(discover::browse_mdns(std::time::Duration::from_millis(2500)));
-            let all = discover::merge(queues, found);
-            let _ = tx.send(Msg::Printers(all));
+            // The loopback probe runs beside the mDNS browse; queues are already shown, and a printer that was slow gets one more try.
+            let probe = std::thread::spawn(discover::probe_loopback);
+            let mut found = discover::browse_mdns(std::time::Duration::from_millis(2500));
+            let lo = probe.join().unwrap_or_default();
+            let retry = lo.is_empty();
+            found.extend(lo);
+            let _ = tx.send(Msg::Printers(discover::merge(queues.clone(), found.clone())));
             ctx.request_repaint();
+            if retry {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                let lo = discover::probe_loopback();
+                if !lo.is_empty() {
+                    found.extend(lo);
+                    let _ = tx.send(Msg::Printers(discover::merge(queues, found)));
+                    ctx.request_repaint();
+                }
+            }
         });
     }
 

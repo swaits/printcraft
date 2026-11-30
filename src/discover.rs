@@ -40,17 +40,24 @@ pub fn browse_mdns(wait: Duration) -> Vec<Printer> {
     found
 }
 
-/// ipp-usb always serves IPP on 127.0.0.1:60000 and up, whether or not avahi announces it: ask each port directly.
+/// Connect timeout and whole-request timeout for the loopback probe.
+pub const PROBE_CONNECT: Duration = Duration::from_millis(300);
+pub const PROBE_TOTAL: Duration = Duration::from_secs(4);
+
+/// Ask one loopback port; gives up after `total` however the server behaves (a hard wall-clock limit, not only the client's).
+pub fn probe_port(port: u16, connect: Duration, total: Duration) -> Option<Printer> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, connect).ok()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::cups::probe_with(&format!("http://127.0.0.1:{port}/ipp/print"), total));
+    });
+    rx.recv_timeout(total).ok().flatten()
+}
+
+/// ipp-usb always serves IPP on 127.0.0.1:60000 and up, whether or not avahi announces it: ask each port directly (short timeouts).
 pub fn probe_loopback() -> Vec<Printer> {
-    let handles: Vec<_> = (60000u16..60010)
-        .map(|port| {
-            std::thread::spawn(move || {
-                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
-                crate::cups::probe(&format!("http://127.0.0.1:{port}/ipp/print"))
-            })
-        })
-        .collect();
+    let handles: Vec<_> = (60000u16..60010).map(|port| std::thread::spawn(move || probe_port(port, PROBE_CONNECT, PROBE_TOTAL))).collect();
     handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
 }
 
@@ -168,6 +175,21 @@ mod tests {
         assert!(install_banner(&usb, &[], false).is_some(), "attached + missing");
         assert!(install_banner(&usb, &[], true).is_none(), "attached + installed");
         assert!(install_banner(&[], &[], false).is_none(), "none attached");
+    }
+
+    #[test]
+    fn silent_server_is_given_up_on_within_the_timeout() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let _conn = l.accept(); // accept, never answer
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        let t = Instant::now();
+        let r = probe_port(port, Duration::from_millis(300), Duration::from_millis(1000));
+        let took = t.elapsed();
+        assert!(r.is_none());
+        assert!(took < Duration::from_millis(2500), "took {took:?}");
     }
 
     #[test]

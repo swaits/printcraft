@@ -13,8 +13,6 @@ pub const STD: [(&str, f64, f64, &str); 7] = [
     ("8.5x11", 8.5, 11.0, "8.5 × 11 in"),
 ];
 
-/// Smallest scale a standard size may be shrunk to so it fits (4x6 in on a 100 x 148 mm postcard).
-const MIN_SCALE: f64 = 0.96;
 pub const MARK_LEN: f64 = 3.0;
 pub const MARK_W: f64 = 0.25;
 const MARK_OFF: f64 = 0.5;
@@ -136,23 +134,18 @@ pub fn trim_bands(sheet: (f64, f64), m: [f64; 4]) -> Vec<Rect> {
     v
 }
 
-fn grid_for(area: &Rect, cw: f64, ch: f64) -> (usize, usize, f64) {
-    let cols = (area.w / (cw * MIN_SCALE) + 1e-9).floor() as usize;
-    let rows = (area.h / (ch * MIN_SCALE) + 1e-9).floor() as usize;
-    if cols == 0 || rows == 0 {
-        return (0, 0, 1.0);
-    }
-    let k = (area.w / (cols as f64 * cw)).min(area.h / (rows as f64 * ch)).min(1.0);
-    (cols, rows, k)
+/// Whole prints of exactly cw x ch that fit in the area: (cols, rows). Never shrunk.
+fn grid_for(area: &Rect, cw: f64, ch: f64) -> (usize, usize) {
+    ((area.w / cw + 1e-9).floor() as usize, (area.h / ch + 1e-9).floor() as usize)
 }
 
 /// Best grid for a standard size: (cols, rows, cell width, cell height), over both orientations of the cell.
 fn best_grid(area: &Rect, w: f64, h: f64, photo_landscape: bool) -> Option<(usize, usize, f64, f64)> {
     let opts = [(w, h), (h, w)].map(|(cw, ch)| {
-        let (c, r, k) = grid_for(area, cw, ch);
-        (c, r, cw * k, ch * k, (cw > ch) == photo_landscape)
+        let (c, r) = grid_for(area, cw, ch);
+        (c * r, c, r, cw, ch, (cw > ch) == photo_landscape)
     });
-    opts.into_iter().filter(|o| o.0 > 0).max_by(|a, b| (a.0 * a.1, a.4).cmp(&(b.0 * b.1, b.4)).then(a.2.total_cmp(&b.2))).map(|o| (o.0, o.1, o.2, o.3))
+    opts.into_iter().filter(|o| o.0 > 0).max_by(|a, b| (a.0, a.5).cmp(&(b.0, b.5)).then(a.3.total_cmp(&b.3))).map(|o| (o.1, o.2, o.3, o.4))
 }
 
 fn inset(r: Rect, d: f64) -> Rect {
@@ -347,11 +340,34 @@ mod tests {
         for img in [(3000, 2000), (2000, 3000)] {
             let sheet = if img.0 > img.1 { (148.0, 100.0) } else { (100.0, 148.0) };
             assert_eq!(n_of(idx("2.5x3.5"), sheet, img), Some(2), "wallet {img:?}");
-            assert_eq!(n_of(idx("2x3"), sheet, img), Some(4), "2x3 {img:?}");
+            assert_eq!(n_of(idx("2x3"), sheet, img), Some(2), "2x3 {img:?}");
             assert_eq!(n_of(idx("3.5x5"), sheet, img), Some(1));
             assert_eq!(n_of(idx("5x7"), sheet, img), None, "5x7 does not fit");
             assert_eq!(n_of(idx("4x6"), sheet, img), None, "4x6 equals the full page");
         }
+    }
+
+    #[test]
+    fn every_listed_size_prints_at_exactly_its_nominal_mm() {
+        let mm = |v: f64| v * 25.4;
+        for (key, w, h, _) in STD.iter().map(|s| (s.0, s.1, s.2, s.3)) {
+            for (sheet, img) in [((100.0, 148.0), (2000, 3000)), ((148.0, 100.0), (3000, 2000)), ((210.0, 297.0), (2000, 3000)), ((215.9, 279.4), (2000, 3000))] {
+                let s = plan(&input(sheet, idx(key), img));
+                if s.size == Size::Full {
+                    continue; // does not fit: falls back to the full page
+                }
+                for c in &s.cells {
+                    let ok = ((c.w - mm(w)).abs() < 1e-9 && (c.h - mm(h)).abs() < 1e-9) || ((c.w - mm(h)).abs() < 1e-9 && (c.h - mm(w)).abs() < 1e-9);
+                    assert!(ok, "{key} on {sheet:?}: cell {}x{} mm", c.w, c.h);
+                }
+            }
+        }
+        let s = plan(&input((100.0, 148.0), idx("2x3"), (2000, 3000)));
+        assert_eq!(s.cells.len(), 2);
+        assert!((s.cells[0].w - 76.2).abs() < 1e-9 && (s.cells[0].h - 50.8).abs() < 1e-9, "{:?}", s.cells[0]);
+        let s = plan(&input((100.0, 148.0), idx("2.5x3.5"), (2000, 3000)));
+        assert_eq!(s.cells.len(), 2);
+        assert!((s.cells[0].w - 88.9).abs() < 1e-9 && (s.cells[0].h - 63.5).abs() < 1e-9);
     }
 
     #[test]
@@ -360,7 +376,7 @@ mod tests {
         i.count = Some(1);
         let s = plan(&i);
         assert_eq!(s.cells.len(), 1);
-        assert_eq!(s.max_n, 4);
+        assert_eq!(s.max_n, 2);
         let c = s.cells[0];
         assert!((c.x + c.w / 2.0 - 50.0).abs() < 1e-6 && (c.y + c.h / 2.0 - 74.0).abs() < 1e-6, "{c:?}");
     }

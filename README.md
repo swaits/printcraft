@@ -16,7 +16,7 @@ and print it with careful color management. No printer driver packages are neede
   little, so that part is printed past the paper and trimmed off. Cut marks stay out of it.
 - Print size: Original shape, Full page, Square, and the standard sizes (2.5 × 3.5 wallet, 2 × 3, 3.5 × 5, 4 × 6, 5 × 7, 8 × 10,
   8.5 × 11) that fit the paper. When a size fits more than once the same photo is repeated on the sheet ("2 per sheet"; the
-  count can be lowered). Sizes may be shrunk up to 4% to fit (2 × 3 in four times on a 100 × 148 mm postcard).
+  count can be lowered). Sizes print at exactly their nominal size and are never shrunk; N per sheet is how many whole prints fit (2 × 3 in twice on a 100 × 148 mm postcard).
   Fixed sizes always crop to fill: drag to pan, scroll or the slider to zoom; every print on the sheet is framed the same.
   Copies is the number of sheets.
 - Border (None, Thin 3 mm, Wide 8 mm) applies to Original shape, Full page and Square; a fixed size leaves its own white space.
