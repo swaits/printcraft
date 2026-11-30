@@ -13,6 +13,7 @@ pub fn norm_uuid(s: &str) -> String {
 /// Browse `_ipp._tcp` for `wait`. (`_ipps._tcp` printers also advertise `_ipp`; TLS is not built in.)
 pub fn browse_mdns(wait: Duration) -> Vec<Printer> {
     let Ok(daemon) = ServiceDaemon::new() else { return vec![] };
+    let _ = daemon.enable_interface(mdns_sd::IfKind::LoopbackV4); // ipp-usb is announced on `lo` only
     let Ok(rx) = daemon.browse("_ipp._tcp.local.") else { return vec![] };
     let end = Instant::now() + wait;
     let mut found: Vec<Printer> = Vec::new();
@@ -37,6 +38,20 @@ pub fn browse_mdns(wait: Duration) -> Vec<Printer> {
     }
     let _ = daemon.shutdown();
     found
+}
+
+/// ipp-usb always serves IPP on 127.0.0.1:60000 and up, whether or not avahi announces it: ask each port directly.
+pub fn probe_loopback() -> Vec<Printer> {
+    let handles: Vec<_> = (60000u16..60010)
+        .map(|port| {
+            std::thread::spawn(move || {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
+                crate::cups::probe(&format!("http://127.0.0.1:{port}/ipp/print"))
+            })
+        })
+        .collect();
+    handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
 }
 
 /// CUPS queues first; discovered printers only when no queue has the same printer-uuid.

@@ -219,6 +219,20 @@ pub fn fetch_attributes(printer_uri: &str) -> Result<IppRequestResponse, String>
     Ok(resp)
 }
 
+/// Ask one IPP endpoint who it is (name, make and model, uuid); `None` when nothing IPP answers.
+pub fn probe(printer_uri: &str) -> Option<Printer> {
+    let op = IppOperationBuilder::get_printer_attributes(uri(printer_uri).ok()?).attributes(["printer-name", "printer-make-and-model", "printer-uuid"]).build().ok()?;
+    let resp = client(printer_uri).ok()?.send(op).ok()?;
+    if !resp.header().status_code().is_success() {
+        return None;
+    }
+    let g = resp.attributes().groups_of(DelimiterTag::PrinterAttributes).next()?;
+    let s = |n: &str| g.get(n).and_then(|a| strs(a.value()).into_iter().next());
+    let make_model = s("printer-make-and-model").unwrap_or_default();
+    let name = s("printer-name").filter(|n| !n.is_empty()).unwrap_or_else(|| make_model.clone());
+    Some(Printer { name, uri: printer_uri.to_string(), make_model, uuid: s("printer-uuid"), cups_queue: false })
+}
+
 pub fn get_caps(printer_uri: &str) -> Result<Caps, String> {
     Ok(parse_caps(fetch_attributes(printer_uri)?.attributes()))
 }

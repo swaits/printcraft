@@ -1,0 +1,17 @@
+//! PrintCraft library: color-managed photo printing over IPP.
+
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
+pub mod app;
+pub mod color;
+pub mod cups;
+pub mod discover;
+pub mod imgio;
+pub mod job;
+pub mod layout;
+pub mod raster;
+pub mod theme;
+#[cfg(test)]
+mod tests;
+
+pub mod bench;

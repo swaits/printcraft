@@ -2,6 +2,7 @@
 
 use crate::imgio::Image;
 use crate::layout::{Layout, Rect};
+use rayon::prelude::*;
 use lcms2::{CIExyY, CIExyYTRIPLE, Flags, Intent, PixelFormat, Profile, ThreadContext, ToneCurve, Transform};
 
 /// Share of out-of-gamut pixels above which perceptual replaces relative colorimetric.
@@ -106,38 +107,84 @@ fn weights(start: f64, len: f64, dst: usize, src: usize) -> Vec<(usize, Vec<f32>
         .collect()
 }
 
+/// Horizontal pass for one source row.
+fn hpass(row: &[f32], wx: &[(usize, Vec<f32>)], o: &mut [f32]) {
+    for (x, (lo, w)) in wx.iter().enumerate() {
+        let mut acc = [0f32; 3];
+        for (k, wk) in w.iter().enumerate() {
+            let p = &row[(lo + k) * 3..][..3];
+            acc[0] += p[0] * wk;
+            acc[1] += p[1] * wk;
+            acc[2] += p[2] * wk;
+        }
+        o[x * 3..x * 3 + 3].copy_from_slice(&acc);
+    }
+}
+
+/// Vertical pass for one output row.
+fn vpass(y: usize, wy: &[(usize, Vec<f32>)], mid: &[f32], y0: usize, dw: usize, o: &mut [f32]) {
+    let (lo, w) = &wy[y];
+    for (k, wk) in w.iter().enumerate() {
+        let r = &mid[(lo + k - y0) * dw * 3..][..dw * 3];
+        for (a, b) in o.iter_mut().zip(r) {
+            *a += b * wk;
+        }
+    }
+}
+
+fn row_span(wy: &[(usize, Vec<f32>)]) -> (usize, usize) {
+    (wy.iter().map(|(lo, _)| *lo).min().unwrap_or(0), wy.iter().map(|(lo, w)| lo + w.len()).max().unwrap_or(0))
+}
+
 /// Lanczos3 resample of region `src` of a linear-light RGB f32 image supplied row by row.
 pub fn resample(get_row: &mut dyn FnMut(usize, &mut [f32]), sw: usize, sh: usize, src: Rect, dw: usize, dh: usize) -> Vec<f32> {
     let (wx, wy) = (weights(src.x, src.w, dw, sw), weights(src.y, src.h, dh, sh));
-    let y0 = wy.iter().map(|(lo, _)| *lo).min().unwrap_or(0);
-    let y1 = wy.iter().map(|(lo, w)| lo + w.len()).max().unwrap_or(0);
+    let (y0, y1) = row_span(&wy);
     let mut mid = vec![0f32; (y1 - y0) * dw * 3];
     let mut row = vec![0f32; sw * 3];
     for y in y0..y1 {
         get_row(y, &mut row);
-        let o = &mut mid[(y - y0) * dw * 3..][..dw * 3];
-        for (x, (lo, w)) in wx.iter().enumerate() {
-            let mut acc = [0f32; 3];
-            for (k, wk) in w.iter().enumerate() {
-                let p = &row[(lo + k) * 3..][..3];
-                acc[0] += p[0] * wk;
-                acc[1] += p[1] * wk;
-                acc[2] += p[2] * wk;
-            }
-            o[x * 3..x * 3 + 3].copy_from_slice(&acc);
-        }
+        hpass(&row, &wx, &mut mid[(y - y0) * dw * 3..][..dw * 3]);
     }
     let mut out = vec![0f32; dw * dh * 3];
-    for (y, (lo, w)) in wy.iter().enumerate() {
-        let o = &mut out[y * dw * 3..][..dw * 3];
-        for (k, wk) in w.iter().enumerate() {
-            let r = &mid[(lo + k - y0) * dw * 3..][..dw * 3];
-            for (a, b) in o.iter_mut().zip(r) {
-                *a += b * wk;
-            }
-        }
+    for (y, o) in out.chunks_exact_mut(dw * 3).enumerate() {
+        vpass(y, &wy, &mid, y0, dw, o);
     }
     out
+}
+
+/// Creates a per-task row reader (each owns its own lcms transform).
+pub type RowMaker<'a> = dyn Fn() -> Result<RowFn<'a>, String> + Sync + 'a;
+pub type RowFn<'a> = Box<dyn FnMut(usize, &mut [f32]) + 'a>;
+
+fn bands(n: usize) -> usize {
+    n.div_ceil(rayon::current_num_threads() * 2).max(1)
+}
+
+/// Same result as [`resample`] (bit for bit), with both passes spread over all cores. `make_rows` is called once
+/// per band of rows, so each task gets its own colour transform.
+pub fn resample_par(make_rows: &RowMaker, sw: usize, sh: usize, src: Rect, dw: usize, dh: usize) -> Result<Vec<f32>, String> {
+    let (wx, wy) = (weights(src.x, src.w, dw, sw), weights(src.y, src.h, dh, sh));
+    let (y0, y1) = row_span(&wy);
+    let mut mid = vec![0f32; (y1 - y0) * dw * 3];
+    let band = bands(y1 - y0);
+    mid.par_chunks_mut(band * dw * 3).enumerate().try_for_each(|(b, chunk)| -> Result<(), String> {
+        let mut rows = make_rows()?;
+        let mut row = vec![0f32; sw * 3];
+        for (i, o) in chunk.chunks_exact_mut(dw * 3).enumerate() {
+            rows(y0 + b * band + i, &mut row);
+            hpass(&row, &wx, o);
+        }
+        Ok(())
+    })?;
+    let mut out = vec![0f32; dw * dh * 3];
+    let band = bands(dh);
+    out.par_chunks_mut(band * dw * 3).enumerate().for_each(|(b, chunk)| {
+        for (i, o) in chunk.chunks_exact_mut(dw * 3).enumerate() {
+            vpass(b * band + i, &wy, &mid, y0, dw, o);
+        }
+    });
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ pipeline
@@ -150,17 +197,17 @@ pub struct Proxy {
     pub scale: f64,
 }
 
-fn source_rows<'a>(img: &'a Image, ctx: &ThreadContext) -> Result<impl FnMut(usize, &mut [f32]) + 'a, String> {
+fn source_rows<'a>(img: &'a Image, ctx: &ThreadContext) -> Result<RowFn<'a>, String> {
     let src = load_or_srgb(ctx, img.icc.as_deref());
     let tr: Transform<[u16; 3], [f32; 3], ThreadContext> =
         Transform::new_flags_context(ctx.clone(), &src, PixelFormat::RGB_16, &working(ctx), PixelFormat::RGB_FLT, Intent::RelativeColorimetric, Flags::default())
             .map_err(|e| e.to_string())?;
     let w = img.w;
-    Ok(move |y: usize, out: &mut [f32]| {
+    Ok(Box::new(move |y: usize, out: &mut [f32]| {
         let inp: &[[u16; 3]] = bytemuck_cast(&img.rgb[y * w * 3..(y + 1) * w * 3]);
         let out: &mut [[f32; 3]] = bytemuck_cast_mut(out);
         tr.transform_pixels(inp, out);
-    })
+    }))
 }
 
 fn bytemuck_cast<T, const N: usize>(s: &[T]) -> &[[T; N]] {
@@ -177,12 +224,11 @@ fn bytemuck_cast_mut<T, const N: usize>(s: &mut [T]) -> &mut [[T; N]] {
 
 impl Proxy {
     pub fn new(img: &Image) -> Result<Proxy, String> {
-        let ctx = ThreadContext::new();
         let s = (PROXY_EDGE as f64 / img.w.max(img.h) as f64).min(1.0);
         let (w, h) = (((img.w as f64 * s).round() as usize).max(1), ((img.h as f64 * s).round() as usize).max(1));
-        let mut rows = source_rows(img, &ctx)?;
         let full = Rect { x: 0.0, y: 0.0, w: img.w as f64, h: img.h as f64 };
-        Ok(Proxy { w, h, data: resample(&mut rows, img.w, img.h, full, w, h), scale: w as f64 / img.w as f64 })
+        let make = || source_rows(img, &ThreadContext::new());
+        Ok(Proxy { w, h, data: resample_par(&make, img.w, img.h, full, w, h)?, scale: w as f64 / img.w as f64 })
     }
 }
 
@@ -266,9 +312,9 @@ pub fn dither_u8(data: &[f32], w: usize, h: usize) -> Vec<u8> {
 /// Render the final page: RGB8, sRGB-declared, exactly `layout.page_px`, paper white outside the image.
 pub fn render_page(img: &Image, lay: &Layout, printer: Option<&[u8]>, intent: Intent) -> Result<Vec<u8>, String> {
     let ctx = ThreadContext::new();
-    let mut rows = source_rows(img, &ctx)?;
     let (dx, dy, dw, dh) = lay.dest;
-    let lin = resample(&mut rows, img.w, img.h, lay.src, dw, dh);
+    let make = || source_rows(img, &ThreadContext::new());
+    let lin = resample_par(&make, img.w, img.h, lay.src, dw, dh)?;
     let dev = to_device(&ctx, &lin, printer, intent)?;
     let dev8 = dither_u8(&dev, dw, dh);
     let (pw, ph) = lay.page_px;
@@ -279,53 +325,61 @@ pub fn render_page(img: &Image, lay: &Layout, printer: Option<&[u8]>, intent: In
     Ok(page)
 }
 
-fn to_device(ctx: &ThreadContext, lin: &[f32], printer: Option<&[u8]>, intent: Intent) -> Result<Vec<f32>, String> {
-    let (prof, intent) = match printer.filter(|d| is_rgb(d)) {
-        Some(d) => (load_or_srgb(ctx, Some(d)), intent),
-        None => (Profile::new_srgb_context(ctx), Intent::RelativeColorimetric),
-    };
-    let tr: Transform<[f32; 3], [u16; 3], ThreadContext> =
-        Transform::new_flags_context(ctx.clone(), &working(ctx), PixelFormat::RGB_FLT, &prof, PixelFormat::RGB_16, intent, Flags::BLACKPOINT_COMPENSATION)
-            .map_err(|e| e.to_string())?;
-    let mut out = vec![[0u16; 3]; lin.len() / 3];
-    tr.transform_pixels(bytemuck_cast(lin), &mut out);
+fn to_device(_ctx: &ThreadContext, lin: &[f32], printer: Option<&[u8]>, intent: Intent) -> Result<Vec<f32>, String> {
+    let n = lin.len() / 3;
+    let mut out = vec![[0u16; 3]; n];
+    let band = n.div_ceil(rayon::current_num_threads() * 2).max(1);
+    out.par_chunks_mut(band).zip(lin.par_chunks(band * 3)).try_for_each(|(o, l)| -> Result<(), String> {
+        let ctx = ThreadContext::new();
+        let (prof, intent) = match printer.filter(|d| is_rgb(d)) {
+            Some(d) => (load_or_srgb(&ctx, Some(d)), intent),
+            None => (Profile::new_srgb_context(&ctx), Intent::RelativeColorimetric),
+        };
+        let tr: Transform<[f32; 3], [u16; 3], ThreadContext> =
+            Transform::new_flags_context(ctx.clone(), &working(&ctx), PixelFormat::RGB_FLT, &prof, PixelFormat::RGB_16, intent, Flags::BLACKPOINT_COMPENSATION)
+                .map_err(|e| e.to_string())?;
+        tr.transform_pixels(bytemuck_cast(l), o);
+        Ok(())
+    })?;
     Ok(out.iter().flatten().map(|&v| v as f32 / 65535.0).collect())
 }
 
-/// Fast preview of the page as RGBA8 from the proxy, optionally soft-proofed through the printer profile.
-pub fn render_preview(proxy: &Proxy, img_size: (usize, usize), lay: &Layout, display_icc: Option<&[u8]>, proof: Option<(&[u8], Intent)>) -> Result<Vec<u8>, String> {
-    let ctx = ThreadContext::new();
-    let (dx, dy, dw, dh) = lay.dest;
-    let s = proxy.scale;
-    let _ = img_size;
-    let src = Rect { x: lay.src.x * s, y: lay.src.y * s, w: lay.src.w * s, h: lay.src.h * s };
-    let mut rows = |y: usize, out: &mut [f32]| out.copy_from_slice(&proxy.data[y * proxy.w * 3..(y + 1) * proxy.w * 3]);
-    let lin = resample(&mut rows, proxy.w, proxy.h, src, dw, dh);
-    let display = load_or_srgb(&ctx, display_icc);
-    let tr: Transform<[f32; 3], [u8; 3], ThreadContext> = match proof.filter(|(d, _)| is_rgb(d)) {
-        Some((icc, intent)) => Transform::new_proofing_context(
-            ctx.clone(),
-            &working(&ctx),
-            PixelFormat::RGB_FLT,
-            &display,
-            PixelFormat::RGB_8,
-            &load_or_srgb(&ctx, Some(icc)),
-            Intent::RelativeColorimetric,
-            intent,
-            Flags::SOFT_PROOFING | Flags::BLACKPOINT_COMPENSATION,
-        ),
-        None => Transform::new_flags_context(ctx.clone(), &working(&ctx), PixelFormat::RGB_FLT, &display, PixelFormat::RGB_8, Intent::RelativeColorimetric, Flags::BLACKPOINT_COMPENSATION),
-    }
-    .map_err(|e| e.to_string())?;
-    let mut px = vec![[0u8; 3]; dw * dh];
-    tr.transform_pixels(bytemuck_cast(&lin), &mut px);
-    let (pw, ph) = lay.page_px;
-    let mut page = vec![255u8; pw * ph * 4];
-    for y in 0..dh {
-        for x in 0..dw {
-            let o = ((dy + y) * pw + dx + x) * 4;
-            page[o..o + 3].copy_from_slice(&px[y * dw + x]);
+/// The whole proxy converted once to display RGBA8 (optionally soft-proofed through the printer profile).
+/// This is what the GPU shows; panning, zooming, Fit/Fill/Border and rotation only change texture coordinates.
+pub struct Display {
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<u8>,
+}
+
+pub fn render_display(proxy: &Proxy, display_icc: Option<&[u8]>, proof: Option<(&[u8], Intent)>) -> Result<Display, String> {
+    let n = proxy.w * proxy.h;
+    let mut rgba = vec![255u8; n * 4];
+    let band = n.div_ceil(rayon::current_num_threads() * 2).max(1);
+    rgba.par_chunks_mut(band * 4).zip(proxy.data.par_chunks(band * 3)).try_for_each(|(o, l)| -> Result<(), String> {
+        let ctx = ThreadContext::new();
+        let display = load_or_srgb(&ctx, display_icc);
+        let tr: Transform<[f32; 3], [u8; 3], ThreadContext> = match proof.filter(|(d, _)| is_rgb(d)) {
+            Some((icc, intent)) => Transform::new_proofing_context(
+                ctx.clone(),
+                &working(&ctx),
+                PixelFormat::RGB_FLT,
+                &display,
+                PixelFormat::RGB_8,
+                &load_or_srgb(&ctx, Some(icc)),
+                Intent::RelativeColorimetric,
+                intent,
+                Flags::SOFT_PROOFING | Flags::BLACKPOINT_COMPENSATION,
+            ),
+            None => Transform::new_flags_context(ctx.clone(), &working(&ctx), PixelFormat::RGB_FLT, &display, PixelFormat::RGB_8, Intent::RelativeColorimetric, Flags::BLACKPOINT_COMPENSATION),
         }
-    }
-    Ok(page)
+        .map_err(|e| e.to_string())?;
+        let mut px = vec![[0u8; 3]; l.len() / 3];
+        tr.transform_pixels(bytemuck_cast(l), &mut px);
+        for (d, p) in o.chunks_exact_mut(4).zip(&px) {
+            d[..3].copy_from_slice(p);
+        }
+        Ok(())
+    })?;
+    Ok(Display { w: proxy.w, h: proxy.h, rgba })
 }

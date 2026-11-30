@@ -14,15 +14,15 @@ pub struct Image {
 
 impl Image {
     pub fn rotate_cw(&self) -> Image {
+        use rayon::prelude::*;
         let (w, h) = (self.w, self.h);
         let mut rgb = vec![0u16; self.rgb.len()];
-        for y in 0..w {
-            for x in 0..h {
+        rgb.par_chunks_mut(h * 3).enumerate().for_each(|(y, row)| {
+            for (x, d) in row.chunks_exact_mut(3).enumerate() {
                 let s = ((h - 1 - x) * w + y) * 3;
-                let d = (y * h + x) * 3;
-                rgb[d..d + 3].copy_from_slice(&self.rgb[s..s + 3]);
+                d.copy_from_slice(&self.rgb[s..s + 3]);
             }
-        }
+        });
         Image { w: h, h: w, rgb, icc: self.icc.clone() }
     }
 }
@@ -192,6 +192,16 @@ fn decode_png(data: &[u8]) -> Result<Image, String> {
     let info = reader.info();
     let icc = info.icc_profile.as_ref().map(|c| c.to_vec()).or_else(|| png_implicit_profile(info));
     let ch = fr.color_type.samples();
+    if ch == 3 {
+        // Opaque RGB (the common export): widen straight to 16 bit in parallel, same values as `to_rgb16`.
+        use rayon::prelude::*;
+        let raw = &buf[..fr.buffer_size()];
+        let rgb: Vec<u16> = match fr.bit_depth {
+            png::BitDepth::Sixteen => raw.par_chunks(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect(),
+            _ => raw.par_iter().map(|&v| v as u16 * 257).collect(),
+        };
+        return Ok(Image { w: fr.width as usize, h: fr.height as usize, rgb, icc });
+    }
     let (samples, max): (Vec<u16>, u32) = match fr.bit_depth {
         png::BitDepth::Sixteen => (buf[..fr.buffer_size()].chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect(), 65535),
         _ => (buf[..fr.buffer_size()].iter().map(|&v| v as u16).collect(), 255),

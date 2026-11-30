@@ -6,6 +6,7 @@ description = "Simple, color-managed photo printing over IPP"
 license = "MIT"
 
 [dependencies]
+rayon = "1.10"
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 ipp = { version = "8.0.0", default-features = false, features = ["client"] }
 jpeg-decoder = "0.3.2"
@@ -20,3 +21,10 @@ tiff = "0.11.3"
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+[dev-dependencies]
+gungraun = "0.20.1"
+
+[[bench]]
+name = "hot"
+harness = false
