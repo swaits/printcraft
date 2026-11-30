@@ -80,3 +80,7 @@ EXIF orientation is not applied. Gray ICC profiles and CMYK files are not suppor
 
 Preview speed: the preview proxy is built by averaging the photo down to about the canvas size first and colour-converting only
 those pixels; printing still converts every pixel exactly (linear-light Lanczos, error-diffusion dither).
+
+## Contributing
+
+After cloning run `git config core.hooksPath scripts/hooks`: the pre-push hook runs `cargo test` and `scripts/check-latency.sh` (instruction-count limits on open, proxy, rotate and crop-frame in `benches/hot.rs`) and blocks the push if either fails.
