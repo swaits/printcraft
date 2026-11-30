@@ -4,7 +4,7 @@ use crate::bench::Tm;
 use crate::color::{self, Display, Plan, Proxy};
 use crate::cups::{self, Caps, Printer};
 use crate::imgio::{self, Image};
-use crate::layout::{self, Crop, Margins};
+use crate::layout::{self, Crop};
 use crate::settings::{self, Store};
 use crate::sheet::{self, Border, Size};
 use crate::{canvas, chart, discover, job, profiles, quiet, theme};
@@ -576,28 +576,17 @@ impl App {
 
     /// The paper laid out each way: first turned to suit the photo, then the other way.
     fn papers(&self) -> Option<Vec<sheet::Paper>> {
-        let m = self.media()?;
-        let mm = |v: i32| v as f64 / 100.0;
-        let cal = self.cal();
-        let one = |land: bool| -> sheet::Paper {
-            if m.canvas_pt.is_some() {
-                return canvas::paper(m, land, cal.as_ref());
-            }
-            let sheet = if land { (mm(m.h), mm(m.w)) } else { (mm(m.w), mm(m.h)) };
-            let mg = if m.borderless { Margins::default() } else { layout::page_margins(Margins { l: mm(m.margins[0]), r: mm(m.margins[1]), t: mm(m.margins[2]), b: mm(m.margins[3]) }, land) };
-            (sheet, [mg.l, mg.r, mg.t, mg.b])
-        };
-        let land = self.landscape();
-        Some(vec![one(land), one(!land)])
+        Some(job::papers(self.media()?, self.cal().as_ref(), self.landscape()))
     }
 
     /// The sheet as it will come out: turned to suit the photo (a fixed print size picks the way that holds more prints);
     /// borderless whenever the printer offers it.
     fn sheet_input(&self) -> Option<sheet::Input> {
-        let papers = self.papers()?;
-        let img = self.dims().unwrap_or((2, 3));
-        let p = papers[sheet::pick_paper(&papers, self.size, img)];
-        Some(sheet::Input { sheet: p.0, margins: p.1, border: self.border, size: self.size, img, count: self.per_sheet, marks: self.marks, bleed: if self.media()?.canvas_pt.is_some() { canvas::bleed_mm(self.cal().as_ref()) } else { 0.0 } })
+        Some(job::sheet_input(self.media()?, self.cal().as_ref(), self.dims().unwrap_or((2, 3)), &self.choices()))
+    }
+
+    fn choices(&self) -> job::Choices {
+        job::Choices { size: self.size, border: self.border, per_sheet: self.per_sheet, marks: self.marks, whole: self.whole, crop: self.crop }
     }
 
     fn plan_sheet(&self) -> Option<sheet::Sheet> {
@@ -605,7 +594,7 @@ impl App {
     }
 
     fn px_sheet(&self, dpi: f64) -> Option<sheet::PxSheet> {
-        Some(sheet::to_px(&self.plan_sheet()?, dpi, self.dims()?, self.crop, self.show_whole()))
+        Some(job::px_sheet(self.media()?, self.cal().as_ref(), self.dims()?, &self.choices(), dpi))
     }
 
     fn intent(&self) -> Intent {
@@ -622,7 +611,7 @@ impl App {
             self.status = "This printer accepts none of PWG raster, URF or JPEG.".into();
             return;
         };
-        let (icc, intent, borderless, copies, dpi, landscape) = (self.printer_icc.as_ref().map(|(_, d)| d.clone()), self.intent(), media.borderless, self.copies, self.dpi() as u32, self.plan_sheet().is_some_and(|s| s.sheet.0 > s.sheet.1));
+        let (icc, intent, borderless, copies, dpi, landscape) = (self.printer_icc.as_ref().map(|(_, d)| d.clone()), self.intent(), media.borderless, self.copies, self.dpi() as u32, job::landscape(&px));
         let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
         self.busy = Some("Preparing print…".into());
         let rot = self.rot;
@@ -630,16 +619,10 @@ impl App {
         std::thread::spawn(move || {
             let t = Tm::start("print");
             let lay = px.layout.clone();
-            let mut img = img;
-            for _ in 0..rot {
-                img = Arc::new(img.rotate_cw());
-            }
-            t.lap("  rotate full image");
             let started = std::time::Instant::now();
-            let r = color::render_page(&img, &lay, icc.as_deref(), intent)
-                .and_then(|mut page| {
-                    sheet::compose(&mut page, &px);
-                    t.lap("  render page (colour, resample, dither)");
+            let r = job::render(&img, rot, &px, icc.as_deref(), intent)
+                .and_then(|page| {
+                    t.lap("  render page (rotate, colour, resample, dither, compose)");
                     let r = job::submit(&page, lay.page_px.0, lay.page_px.1, landscape, dpi, &pr.uri, &caps, &media, borderless, copies, format, &name);
                     t.lap("  encode document and send");
                     r

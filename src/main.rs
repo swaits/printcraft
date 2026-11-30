@@ -45,6 +45,17 @@ fn chart_commands() -> bool {
         }
         return true;
     }
+    if let Some(photo) = after("--dry-run-print") {
+        let (Some(printer), Some(out)) = (after("--printer"), after("--out")) else {
+            eprintln!("usage: printcraft --dry-run-print PHOTO --printer QUEUE --out OUT.png [--size KEY]");
+            std::process::exit(2);
+        };
+        if let Err(e) = printcraft::job::dry_run_cli(&photo, &printer, &out, after("--size").as_deref()) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return true;
+    }
     if let Some(uri) = after("--print-chart") {
         let fmt = after("--format").unwrap_or_else(|| "pwg".into());
         if let Err(e) = printcraft::chart::print_chart(&uri, &fmt, a.iter().any(|x| x == "--dry-run")) {

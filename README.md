@@ -43,7 +43,11 @@ and print it with careful color management. No printer driver packages are neede
 Calibrate… next to the printer prints a calibration sheet (rulers A top, B right, C bottom, D left, digits at least 2.5 mm
 tall). Tear it and type the number at each torn edge (+ is cut into the card, - is paper beyond it); Save keeps it per printer
 and paper in `printers.toml`. Layout, preview trim line and bleed (0.5 mm calibrated, 1.5 mm not) then use the measured card.
-Driverless printers are not calibrated. The last printer and the folder photos were opened from are restored at start.
+Driverless printers are not calibrated. The readings are canvas edges as the sheet comes out (A is canvas row 0); a landscape photo is laid out on
+the canvas turned a quarter turn counter-clockwise and sent turned clockwise, so A is the layout's left edge, B its top, C its right, D its bottom
+(`layout::page_margins`). `printcraft --dry-run-print PHOTO --printer QUEUE --out OUT.png [--size KEY]` runs the Print button's pipeline
+(remembered choices and calibration from `PRINTCRAFT_SETTINGS` or `printers.toml`, capabilities from CUPS), writes the raster the device
+would receive and prints the job attributes; nothing is sent. The last printer and the folder photos were opened from are restored at start.
 
 ## Color pipeline
 

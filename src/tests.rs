@@ -747,3 +747,143 @@ fn jpeg_for_a_printer_is_exact_lossless_ish_and_tagged() {
     let back = d.decode().unwrap();
     assert_eq!(back.len(), px.len());
 }
+
+// ---- Calibrated canvas queue: the final raster the Print button would send, measured in pixels.
+
+mod calibrated_selphy {
+    use crate::job;
+    use crate::settings::{Calibration, PrinterPrefs};
+
+    const URI: &str = "http://localhost:631/printers/Canon_SELPHY_CP1500";
+    /// mm to device pixels at 300 dpi.
+    const PX: f64 = 300.0 / 25.4;
+
+    fn caps() -> crate::cups::Caps {
+        let ppd = String::from_utf8_lossy(include_bytes!("../tests/fixtures/canon_selphy_cp1500_gutenprint.ppd")).into_owned();
+        crate::canvas::caps_from_ppd(&ppd).unwrap()
+    }
+
+    /// The owner's saved readings (printers.toml, 2026-11-30) and remembered choices.
+    fn prefs(size: &str) -> PrinterPrefs {
+        let mut p = PrinterPrefs { paper: Some("10000x14800".into()), size: Some(size.into()), fit: Some("fill".into()), border: Some("none".into()), ..Default::default() };
+        p.calibration.insert("10000x14800".into(), Calibration::new([-0.5, 0.0, 1.0, -0.5], 0.5, "2026-11-30".into()));
+        p
+    }
+
+    /// Mid-grey photo with a 1-px red frame.
+    fn photo(w: usize, h: usize) -> crate::imgio::Image {
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let edge = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+                rgb.extend_from_slice(&if edge { [65535, 0, 0] } else { [32768, 32768, 32768] });
+            }
+        }
+        crate::imgio::Image { w, h, rgb, icc: None }
+    }
+
+    /// Edges (top, bottom, left, right) of the printed area in the device raster, measured along its middle
+    /// column and row: first and one past the last non-white pixel.
+    fn edges(r: &[u8], w: usize, h: usize) -> (usize, usize, usize, usize) {
+        let ink = |x: usize, y: usize| r[(y * w + x) * 3..(y * w + x) * 3 + 3].iter().any(|&v| v < 250);
+        let col: Vec<usize> = (0..h).filter(|&y| ink(w / 2, y)).collect();
+        let row: Vec<usize> = (0..w).filter(|&x| ink(x, h / 2)).collect();
+        (col[0], col[col.len() - 1] + 1, row[0], row[row.len() - 1] + 1)
+    }
+
+    /// The calibrated card in the portrait canvas, mm from the canvas's top and left: (top, bottom, left, right).
+    fn card() -> (f64, f64, f64, f64) {
+        let (cw, ch) = (299.52 * crate::canvas::PT_MM, 449.28 * crate::canvas::PT_MM);
+        let (ox, oy) = ((cw - 100.0) / 2.0, (ch - 148.0) / 2.0);
+        let [a, b, c, d] = [-0.5, 0.0, 1.0, -0.5];
+        (oy + a, ch - (oy + c), ox + d, cw - (ox + b))
+    }
+
+    fn near(got: usize, mm: f64, what: &str) {
+        assert!((got as f64 - mm * PX).abs() <= 1.0, "{what}: {got} px, expected {:.2} px ({mm:.3} mm)", mm * PX);
+    }
+
+    fn run(img: (usize, usize), size: &str) -> job::DryRun {
+        job::dry_run(&photo(img.0, img.1), URI, &caps(), &prefs(size), None, None, "t").unwrap()
+    }
+
+    /// Whole sheet: the photo covers the calibrated card plus the bleed at all four edges, for either photo shape.
+    #[test]
+    fn whole_sheet_reaches_each_calibrated_edge_plus_the_bleed() {
+        let (t, b, l, r) = card();
+        for (img, land) in [((1800, 1200), true), ((1200, 1800), false)] {
+            let d = run(img, "full");
+            assert_eq!((d.w, d.h, d.landscape), (1248, 1872, land), "{img:?}");
+            let e = edges(&d.raster, d.w, d.h);
+            near(e.0, t - 0.5, "top (A)");
+            near(e.1, b + 0.5, "bottom (C)");
+            near(e.2, l - 0.5, "left (D)");
+            near(e.3, r + 0.5, "right (B)");
+        }
+        // the owner's numbers: top 50 px, bottom 1804 px, left 22 px, right 1220 px
+        let d = run((1800, 1200), "full");
+        let e = edges(&d.raster, d.w, d.h);
+        assert!(e.0.abs_diff(50) <= 1 && e.1.abs_diff(1804) <= 1 && e.2.abs_diff(22) <= 1 && e.3.abs_diff(1220) <= 1, "{e:?}");
+    }
+
+    /// The remembered "original" (photo's own shape): its long ends reach the calibrated top and bottom plus the bleed
+    /// and it is centred across the calibrated card.
+    #[test]
+    fn photos_own_shape_reaches_the_calibrated_ends_and_is_centred_on_the_card() {
+        let (t, b, l, r) = card();
+        for img in [(1800, 1200), (1200, 1800)] {
+            let d = run(img, "original");
+            let e = edges(&d.raster, d.w, d.h);
+            near(e.0, t - 0.5, "top (A)");
+            near(e.1, b + 0.5, "bottom (C)");
+            let mid = (e.2 + e.3) as f64 / 2.0;
+            assert!((mid - (l + r) / 2.0 * PX).abs() <= 1.0, "centre across: {mid} px, expected {:.2} px", (l + r) / 2.0 * PX);
+            assert!(e.2 as f64 >= (l - 0.5) * PX - 1.0 && e.3 as f64 <= (r + 0.5) * PX + 1.0, "{e:?}");
+        }
+    }
+
+    /// The calibration sheet and a photo go out the same way: same attributes, a 1248 x 1872 portrait raster, the
+    /// PWG header's orientation, and canvas row 0 is the end the sheet calls A.
+    #[test]
+    fn chart_and_photo_jobs_put_the_canvas_top_at_the_same_end() {
+        let caps = caps();
+        let m = &caps.media[0];
+        let paper = crate::canvas::CanvasPaper::from_media(m).unwrap();
+        let (rgb, w, h) = crate::chart::canvas_page(300, "Canon_SELPHY_CP1500", &m.label, &paper);
+        assert_eq!((w, h), (1248, 1872));
+        let chart_doc = job::make_document(&rgb, w, h, false, 300, m, "image/pwg-raster").unwrap();
+        let attrs = |data: Vec<u8>, name: &str| -> (Vec<String>, String) {
+            let j = crate::cups::Job { printer_uri: URI, caps: &caps, media: m, borderless: true, copies: 1, dpi: 300, format: "image/pwg-raster", data, name };
+            let a = crate::cups::job_attributes(&j).unwrap().iter().map(|a| format!("{}={}", a.name(), a.value())).filter(|a| !a.starts_with("job-name")).collect();
+            (a, crate::raster::describe_document("image/pwg-raster", &j.data))
+        };
+        let (ca, ch) = attrs(chart_doc.clone(), "chart");
+        for img in [(1800, 1200), (1200, 1800)] {
+            let d = run(img, "full");
+            let doc = job::make_document(&d.raster, d.w, d.h, false, 300, m, "image/pwg-raster").unwrap();
+            let (pa, ph) = attrs(doc, "photo");
+            assert_eq!(ca, pa, "same job attributes");
+            assert!(pa.iter().all(|a| !a.starts_with("orientation")), "{pa:?}");
+            assert_eq!(ch, ph, "same PWG header (size, orientation)");
+        }
+        // the chart is sent unturned: its raster rows are the document's rows
+        assert_eq!(&chart_doc[chart_doc.len() - 16..], &crate::raster::pwg_raster(&rgb, w, h, 300, m.page_pts(), &m.name, "photographic")[chart_doc.len() - 16..]);
+        // the A label is printed in the top half of the canvas, C in the bottom half: the chart's dark ink near
+        // the card's top-centre ruler shows A's bars start at canvas row 62 (the assumed card top)
+        let dark = |x: usize, y: usize| rgb[(y * w + x) * 3] < 128;
+        let top_rows: Vec<usize> = (0..h / 2).filter(|&y| (w / 3..2 * w / 3).any(|x| dark(x, y))).collect();
+        assert!(!top_rows.is_empty() && top_rows[0] < 62 + 24, "A's ruler sits at the canvas top: {:?}", top_rows.first());
+    }
+
+    /// Old remembered size words still resolve to the entries offered now (calibrated card included).
+    #[test]
+    fn old_remembered_size_words_resolve() {
+        use crate::sheet::Size;
+        for (k, want) in [("original", Size::Original), ("full", Size::Full), ("square", Size::Square)] {
+            for img in [(1800, 1200), (1200, 1800)] {
+                let (_, c) = job::restore(&caps(), &prefs(k), img, None).unwrap();
+                assert_eq!(c.size, want, "{k} {img:?}");
+            }
+        }
+    }
+}

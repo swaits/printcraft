@@ -69,9 +69,11 @@ pub fn mm_to_px(mm: f64, dpi: f64) -> usize {
     (mm / 25.4 * dpi).round() as usize
 }
 
-/// Margins as seen on the (possibly landscape) page.
+/// Margins as seen on the (possibly landscape) page. A landscape page is turned clockwise (`rotate_cw`) onto the
+/// portrait sheet, so the page's left edge becomes the sheet's top, its top the sheet's right, its right the sheet's
+/// bottom and its bottom the sheet's left.
 pub fn page_margins(m: Margins, landscape: bool) -> Margins {
-    if landscape { Margins { l: m.b, t: m.l, r: m.t, b: m.r } } else { m }
+    if landscape { Margins { l: m.t, t: m.r, r: m.b, b: m.l } } else { m }
 }
 
 pub fn layout(p: &Params) -> Layout {
@@ -195,6 +197,27 @@ mod tests {
         p.margins = Margins { l: 3.0, r: 3.0, t: 2.0, b: 5.0 };
         let l = layout(&p);
         assert_eq!(l.printable, (mm_to_px(3.0, 300.0), mm_to_px(2.0, 300.0), 1200 - 2 * mm_to_px(3.0, 300.0), 1800 - mm_to_px(7.0, 300.0)));
+    }
+
+    #[test]
+    fn landscape_margins_land_on_the_portrait_edges_rotate_cw_turns_them_to() {
+        // a 4 x 3 landscape page with one marked pixel in the middle of each edge
+        let (w, h) = (4, 3);
+        let mut buf = vec![0u8; w * h * 3];
+        for (x, y, v) in [(0, 1, 1u8), (w - 1, 1, 2), (1, 0, 3), (1, h - 1, 4)] {
+            buf[(y * w + x) * 3] = v; // 1 left, 2 right, 3 top, 4 bottom of the landscape page
+        }
+        let r = rotate_cw(&buf, w, h); // now 3 x 4 portrait
+        let at = |v: u8| r.chunks(3).position(|c| c[0] == v).map(|i| (i % h, i / h)).unwrap();
+        let (pw, ph) = (h, w);
+        let edge = |(x, y): (usize, usize)| if y == 0 { "t" } else if y == ph - 1 { "b" } else if x == 0 { "l" } else if x == pw - 1 { "r" } else { "?" };
+        // the portrait edge each landscape edge ends up on
+        let (l, rr, t, b) = (edge(at(1)), edge(at(2)), edge(at(3)), edge(at(4)));
+        let m = Margins { l: 1.0, r: 2.0, t: 3.0, b: 4.0 };
+        let g = page_margins(m, true);
+        let of = |e: &str| match e { "l" => m.l, "r" => m.r, "t" => m.t, "b" => m.b, _ => f64::NAN };
+        assert_eq!((g.l, g.r, g.t, g.b), (of(l), of(rr), of(t), of(b)), "landscape l r t b come from portrait {l} {rr} {t} {b}");
+        assert_eq!((l, t), ("t", "r"), "the landscape page's left edge is the device's top");
     }
 
     #[test]
