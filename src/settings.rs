@@ -117,7 +117,8 @@ mod tests {
         p.calibration.insert("10000x14800".into(), Calibration::new([1.0, -0.5, 0.5, 9.0], 0.5, "2026-11-30".into()));
         s.printers.insert(printer_key(Some("urn:uuid:743D2710-2B6C-4FBE-8A04-5003CFF637BA"), "Selphy"), p);
         s.printers.insert(printer_key(None, "Kitchen: HP"), PrinterPrefs::default());
-        let path = std::env::temp_dir().join(format!("pc-settings-{}/printers.toml", std::process::id()));
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("pc-settings-{}-{uniq}/printers.toml", std::process::id()));
         s.save(&path).unwrap();
         assert_eq!(Store::load(&path), s);
         assert!(s.printers.contains_key("743d2710-2b6c-4fbe-8a04-5003cff637ba"), "uuid key normalised");

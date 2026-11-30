@@ -184,7 +184,8 @@ mod tests {
 
     #[test]
     fn finds_ipp_over_usb_interface_in_sysfs_fixture() {
-        let root = std::env::temp_dir().join(format!("pc-sysfs-{}", std::process::id()));
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("pc-sysfs-{}-{uniq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         w(&root.join("1-2/product"), "SELPHY CP1500\n");
         for (i, (c, s, p)) in [("07", "01", "04"), ("07", "01", "02")].iter().enumerate() {
