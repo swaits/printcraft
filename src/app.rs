@@ -1295,7 +1295,8 @@ mod tests {
     fn restored_choice_survives_a_trip_through_the_settings_file() {
         let selphy = pr("Canon_SELPHY_CP1500", Some("urn:uuid:AAAA-1"));
         let s = Store { last_printer: Some(settings::printer_key(selphy.uuid.as_deref(), &selphy.name)), last_printer_name: Some(selphy.name.clone()), last_folder: Some("/photos".into()), ..Default::default() };
-        let path = std::env::temp_dir().join(format!("pc-last-{}/printers.toml", std::process::id()));
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("pc-last-{}-{uniq}/printers.toml", std::process::id()));
         s.save(&path).unwrap();
         let back = Store::load(&path);
         assert_eq!(auto_choice(&[pr("Brother", None), selphy], Some(0), false, &back), Some(1));

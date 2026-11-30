@@ -48,7 +48,8 @@ mod tests {
         let e = validate(&srgb).unwrap_err();
         assert!(e.contains("not a printer profile"), "{e}");
         assert!(validate(b"not a profile").unwrap_err().contains("not a color profile"));
-        let dir = std::env::temp_dir().join(format!("pc-prof-{}", std::process::id()));
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("pc-prof-{}-{uniq}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("screen.icc");
         std::fs::write(&f, &srgb).unwrap();

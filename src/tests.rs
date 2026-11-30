@@ -284,6 +284,16 @@ struct Spawned {
 
 impl Drop for Spawned {
     fn drop(&mut self) {
+        // Ask first, so the server unregisters from DNS-SD/Avahi cleanly;
+        // a SIGKILL leaves that registration to time out and the next
+        // server's startup then races the stale entry.
+        let _ = std::process::Command::new("kill").args(["-TERM", &self.child.id().to_string()]).status();
+        for _ in 0..20 {
+            if self.child.try_wait().is_ok_and(|s| s.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -314,34 +324,57 @@ fn end_to_end_jpeg_to_ippeveprinter() {
 
 fn e2e(short: &str) {
     use crate::{discover, job, layout};
+    // The two e2e tests (and any concurrent test process) share the machine's
+    // ports, mDNS and CPU: run them one at a time so a port picked here cannot
+    // be taken by the sibling test before ippeveprinter binds it, and so the
+    // two servers do not starve each other at startup.
+    static E2E_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::process::Command::new("ippeveprinter").arg("--version").output().is_err() {
         eprintln!("E2E NOT RUN: ippeveprinter not installed");
         return;
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let dir = std::env::temp_dir().join(format!("pc-e2e-{short}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let name = format!("PrintCraft E2E {short} {}", std::process::id());
     let conf = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/selphy.conf");
-    let child = std::process::Command::new("prlimit")
-        .args(["--core=1:1", "--", "ippeveprinter", "-k", "-d"])
-        .arg(&dir)
-        .args(["-p", &port.to_string(), "-a", conf, &name])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let _guard = Spawned { child, dir: dir.clone() };
-    let direct = format!("http://127.0.0.1:{port}/ipp/print");
-    let mut ready = false;
-    for _ in 0..50 {
-        if cups::get_caps(&direct).is_ok() {
-            ready = true;
-            break;
+    // ippeveprinter cannot run without DNS-SD (CUPS 2.4.20: `-r` is a subtype
+    // list, and with no D-Bus it exits "Unable to initialize DNS-SD"), and it
+    // intermittently aborts inside Avahi's D-Bus glue (request_dispatch
+    // assertion, SIGABRT) before answering. So start a fresh server (new port,
+    // dir and name) when one exits before it is ready, up to 5 times. Each
+    // attempt waits on a wall-clock deadline, not a poll count.
+    let (mut guard, dir, name, direct) = 'attempt: {
+        let mut last_log = String::new();
+        for _ in 0..5 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("pc-e2e-{short}-{}-{uniq}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let name = format!("PrintCraft E2E {short} {} {uniq}", std::process::id());
+            let log_path = dir.join("ippeveprinter.log");
+            let child = std::process::Command::new("prlimit")
+                .args(["--core=1:1", "--", "ippeveprinter", "-k", "-d"])
+                .arg(&dir)
+                .args(["-p", &port.to_string(), "-a", conf, &name])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::from(std::fs::File::create(&log_path).unwrap()))
+                .spawn()
+                .unwrap();
+            let mut guard = Spawned { child, dir: dir.clone() };
+            let direct = format!("http://127.0.0.1:{port}/ipp/print");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if cups::get_caps(&direct).is_ok() {
+                    break 'attempt (guard, dir, name, direct);
+                }
+                if guard.child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            last_log = std::fs::read_to_string(&log_path).unwrap_or_default();
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert!(ready, "ippeveprinter did not start");
+        panic!("ippeveprinter did not become ready in 5 attempts: {last_log}");
+    };
+    let _guard = &mut guard;
     let found = discover::browse_mdns(std::time::Duration::from_secs(4));
     let via_mdns = found.iter().find(|p| p.name.contains(&name));
     eprintln!("E2E discovery: {}", if via_mdns.is_some() { "mDNS found the printer" } else { "mDNS did not find it; using direct URI" });
@@ -380,8 +413,9 @@ fn e2e(short: &str) {
     assert!([7, 8, 9].contains(&info.state), "{info:?}");
 
     let mut got = None;
-    for _ in 0..100 {
-        if let Some(f) = files_in(&dir).into_iter().find(|f| std::fs::metadata(f).map(|m| m.len() > 1000).unwrap_or(false)) {
+    let spool_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < spool_deadline {
+        if let Some(f) = files_in(&dir).into_iter().find(|f| f.extension().is_none_or(|e| e != "log") && std::fs::metadata(f).map(|m| m.len() > 1000).unwrap_or(false)) {
             std::thread::sleep(std::time::Duration::from_millis(200));
             got = Some(std::fs::read(f).unwrap());
             break;
