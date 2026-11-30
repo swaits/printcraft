@@ -7,14 +7,13 @@ use crate::imgio::{self, Image};
 use crate::layout::{self, Crop};
 use crate::settings::{self, Store};
 use crate::sheet::{self, Border, Size};
-use crate::{canvas, chart, discover, job, profiles, quiet, theme};
+use crate::{canvas, chart, discover, job, profiles, quiet, style};
 use eframe::egui::{self, Align2, Color32, RichText, Sense, Stroke, StrokeKind};
 use lcms2::Intent;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-const SIDEBAR: f32 = 320.0;
 const PREVIEW_EDGE: f64 = 1100.0; // page layout resolution only; the picture itself is the display proxy
 const LOW_PPI: f64 = 200.0;
 
@@ -37,7 +36,6 @@ enum Msg {
 pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    accent: Color32,
     /// Full-resolution photo as decoded; never touched until Print.
     img: Option<Arc<Image>>,
     /// Quarter turns clockwise applied on top of `img` (preview and layout use it; Print rotates the pixels).
@@ -85,14 +83,6 @@ pub struct App {
     shot: Option<(String, u32)>,
     usb_seen: usize,
     usb_poll: std::time::Instant,
-}
-
-/// Left-aligned widget in a box of fixed height, so panels never change height as text changes.
-fn fixed(ui: &mut egui::Ui, h: f32, w: impl egui::Widget) {
-    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), h), egui::Layout::top_down(egui::Align::Min), |ui| {
-        ui.set_min_height(h);
-        ui.add(w);
-    });
 }
 
 pub fn profile_dir() -> PathBuf {
@@ -153,12 +143,11 @@ pub fn auto_choice(printers: &[Printer], sel: Option<usize>, user_picked: bool, 
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, arg: Option<PathBuf>) -> App {
-        let (bg, accent) = theme::apply(&cc.egui_ctx, &theme::load());
-        let _ = bg;
+        style::install(&cc.egui_ctx);
         let (tx, rx) = channel();
         let display_icc = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join(".config/printcraft/display.icc")).ok()).filter(|d| color::is_rgb(d));
         let mut app = App {
-            tx, rx, accent, img: None, rot: 0, proxy: None, path: None, color_gen: 0, plan_dirty: false, disp_dirty: false, shown_proof: false, printers: vec![], searching: false, usb_hint: None, sel: None, caps: None, media_idx: 0,
+            tx, rx, img: None, rot: 0, proxy: None, path: None, color_gen: 0, plan_dirty: false, disp_dirty: false, shown_proof: false, printers: vec![], searching: false, usb_hint: None, sel: None, caps: None, media_idx: 0,
             size: Size::Full, whole: false, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], profile: None, store: Store::load(&settings::default_path()), store_path: settings::default_path(), prefs_dirty: false, user_picked: false, calib_open: false, calib_edit: [0.0; 4], calib_bleed: settings::Calibration::BLEED_MM, shot_calib: std::env::var_os("PRINTCRAFT_SHOT_CALIB").is_some(), printer_icc: None, plan: None,
             soft_proof: false, display_icc, tex: None, busy: None, status: String::new(),
             usb_seen: 0,
@@ -659,57 +648,97 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        egui::Panel::bottom("printbar").frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8))).show(ui, |ui| {
+        let foot = egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 16, bottom: 12 });
+        egui::Panel::bottom("printbar").frame(foot).show_separator_line(false).show(ui, |ui| {
+            let top = ui.max_rect().top() - 16.0;
+            ui.painter().hline(ui.max_rect().x_range(), top + 0.5, Stroke::new(1.0, style::LINE));
             let ready = self.img.is_some() && self.caps_ref().is_some() && self.media().is_some() && self.busy.is_none() && !self.plan_dirty;
-            let b = egui::Button::new(RichText::new("Print").size(20.0).strong()).fill(self.accent).min_size(egui::vec2(ui.available_width(), 46.0));
-            if ui.vertical_centered_justified(|ui| ui.add_enabled(ready, b)).inner.clicked() {
-                self.print(&ctx);
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let before = self.copies;
+                style::stepper(ui, &mut self.copies, 1..=99).on_hover_text("Copies: how many sheets");
+                if self.copies != before {
+                    ui.ctx().request_repaint();
+                }
+                let w = ui.available_width();
+                let b = ui.add_enabled_ui(ready, |ui| style::button(ui, egui::vec2(w, 36.0), "Print", style::semibold(14.0), style::PRINT_BG, None, style::PRINT_FG, None)).inner;
+                if b.clicked() && ready {
+                    self.print(&ctx);
+                }
+            });
+            ui.add_space(-2.0);
+            // Two lines at most, always the same height, so the footer never moves.
             let line = self.busy.clone().unwrap_or_else(|| self.status.clone());
-            fixed(ui, 36.0, egui::Label::new(RichText::new(line).weak().small()).wrap());
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::hover());
+            if !line.is_empty() {
+                let mut job = egui::text::LayoutJob::simple(line.clone(), style::body(12.0), style::LABEL, rect.width() - 14.0);
+                job.wrap.max_rows = 2;
+                job.halign = egui::Align::Center;
+                let g = ui.painter().layout_job(job);
+                let one = g.rows.len() == 1;
+                let x = rect.center().x + if one { 6.0 } else { 0.0 };
+                let gw = g.rows.first().map(|r| r.rect().width()).unwrap_or(0.0);
+                if one {
+                    ui.painter().circle_filled(egui::pos2(x - gw / 2.0 - 7.0, rect.top() + 7.5), 3.0, style::KNOB_OFF);
+                }
+                ui.painter().galley(egui::pos2(x, rect.top()), g, style::LABEL);
+                if !one {
+                    resp.on_hover_text(line);
+                }
+            }
         });
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = style::GAP;
+            ui.add_space(20.0);
             self.section_photo(ui, &ctx);
             self.section_printer(ui, &ctx);
-            self.section_paper(ui, &ctx);
-            self.section_size(ui);
-            self.section_border(ui);
-            self.section_marks(ui);
+            self.section_layout(ui, &ctx);
             self.section_color(ui);
-            self.section_copies(ui);
         });
+    }
+
+    /// Space, the rule and the heading that open a group.
+    fn group(ui: &mut egui::Ui, name: &str, note: &str, note_col: Color32) {
+        ui.add_space(4.0);
+        style::rule(ui);
+        ui.add_space(5.0);
+        style::heading(ui, name, note, note_col);
+        ui.add_space(2.0);
     }
 
     fn section_photo(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("PrintCraft");
-        ui.horizontal(|ui| {
-            if ui.button("Open photo…").clicked() {
-                self.open(ctx, None);
-            }
-            if ui.add_enabled(self.img.is_some(), egui::Button::new("Rotate 90°")).clicked() {
-                self.rotate();
-            }
-        });
+        if style::button(ui, egui::vec2(ui.available_width(), 34.0), "Open photo…", style::semibold(13.0), style::FIELD, Some(style::FIELD_LINE), style::FG, Some(style::folder)).clicked() {
+            self.open(ctx, None);
+        }
+        ui.add_space(-2.0);
         let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Drop a PNG, TIFF or JPEG here".into());
-        ui.add(egui::Label::new(RichText::new(name).weak()).truncate());
+        let size = self.img.as_ref().map(|i| format!("{} × {}", i.w, i.h)).unwrap_or_default();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 16.0), Sense::hover());
+        let p = ui.painter();
+        let g = p.layout_no_wrap(size, style::body(12.0), style::LABEL);
+        let sw = g.size().x;
+        p.galley(egui::pos2(rect.right() - sw, rect.center().y - g.size().y / 2.0), g, style::LABEL);
+        let col = if self.path.is_some() { style::FG } else { style::LABEL };
+        let mut job = egui::text::LayoutJob::simple_singleline(name, style::body(13.0), col);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - sw - 12.0);
+        let g = p.layout_job(job);
+        p.galley(egui::pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, col);
     }
 
     fn section_printer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.separator();
-        ui.label(RichText::new("Printer").strong());
+        Self::group(ui, "Printer", "", style::LABEL);
         let cur = self.sel.and_then(|i| self.printers.get(i)).map(|p| p.label()).unwrap_or_else(|| if self.searching { "Looking for printers…".into() } else { "No printer found".into() });
         let mut pick = None;
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("printer").width(SIDEBAR - 90.0).selected_text(cur).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("printer").width(ui.available_width() - style::H - 8.0).icon(style::chevron_icon).selected_text(cur).show_ui(ui, |ui| {
                 for (i, p) in self.printers.iter().enumerate() {
                     if ui.selectable_label(self.sel == Some(i), p.label()).clicked() {
                         pick = Some(i);
                     }
                 }
             });
-            if ui.button("Refresh").clicked() {
+            if style::icon_button(ui, style::refresh).on_hover_text("Refresh the printer list").clicked() {
                 self.refresh_printers(ctx);
             }
         });
@@ -718,23 +747,30 @@ impl App {
         }
         let canvas = self.media().is_some_and(|m| m.canvas_pt.is_some());
         let cal = self.cal();
-        ui.horizontal(|ui| {
-            let b = ui.add_enabled(canvas && self.busy.is_none(), egui::Button::new("Calibrate…").small()).on_hover_text("Measure where the card sits in this printer, so photos land exactly on the perforations.").on_disabled_hover_text("Only for printers set up through Gutenprint (such as the Canon SELPHY), where the card sits inside a larger page.");
+        ui.add_space(-4.0);
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let b = ui
+                .add_enabled_ui(canvas && self.busy.is_none(), |ui| style::link(ui, "Calibrate…"))
+                .inner
+                .on_hover_text("Measure where the card sits in this printer, so photos land exactly on the perforations.")
+                .on_disabled_hover_text("Only for printers set up through Gutenprint (such as the Canon SELPHY), where the card sits inside a larger page.");
             if b.clicked() {
                 self.open_calibration();
             }
             let t = match (&cal, canvas) {
-                (Some(c), _) => format!("Calibrated {}", c.date),
+                (Some(c), _) => format!("Calibrated {}", style::short_date(&c.date)),
                 (None, true) => "Not calibrated".into(),
                 _ => String::new(),
             };
-            ui.add(egui::Label::new(RichText::new(t).weak().small()).truncate());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(t).size(12.0).color(style::LABEL)).truncate());
+            });
         });
         if let Some(h) = &self.usb_hint {
-            ui.label(RichText::new(h).small().color(Color32::from_rgb(230, 180, 80)));
+            ui.label(RichText::new(h).size(12.0).color(style::WARN));
         }
         if let Some(Err(e)) = &self.caps {
-            ui.colored_label(Color32::from_rgb(230, 110, 100), format!("Could not read printer: {e}"));
+            ui.label(RichText::new(format!("Could not read printer: {e}")).size(12.0).color(style::ERROR));
         }
     }
 
@@ -812,7 +848,7 @@ impl App {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("Save").strong()).fill(self.accent)).clicked() {
+                if ui.add(egui::Button::new(RichText::new("Save").strong())).clicked() {
                     save = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -840,23 +876,7 @@ impl App {
         }
     }
 
-    fn section_paper(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.separator();
-        ui.label(RichText::new("Paper").strong());
-        let names: Vec<String> = self.caps_ref().map(|c| c.media.iter().map(|m| m.label.clone()).collect()).unwrap_or_default();
-        let cur = names.get(self.media_idx).cloned().unwrap_or_else(|| "–".into());
-        let before = self.media_idx;
-        egui::ComboBox::from_id_salt("media").width(SIDEBAR - 24.0).selected_text(cur).show_ui(ui, |ui| {
-            for (i, n) in names.iter().enumerate() {
-                ui.selectable_value(&mut self.media_idx, i, n);
-            }
-        });
-        if self.media_idx != before {
-            self.per_sheet = None;
-            self.fix_size();
-            self.apply_profile_for_paper(ctx);
-            self.prefs_dirty = true;
-        }
+    fn section_layout(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let kind = match (self.caps_ref(), self.media()) {
             (Some(c), Some(m)) if c.ready == Some((m.w, m.h)) => c.ready_type.clone().map(|t| format!("Paper type: {t}")),
             _ => None,
@@ -865,124 +885,153 @@ impl App {
             (Some(c), Some(m)) if c.ready.is_some() && c.ready != Some((m.w, m.h)) => "Not the paper in the printer now".to_string(),
             _ => kind.unwrap_or_default(),
         };
-        fixed(ui, 16.0, egui::Label::new(RichText::new(loaded).weak().small()).truncate());
-    }
-
-    fn section_size(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        ui.label(RichText::new("Print size").strong());
+        Self::group(ui, "Layout", &loaded, style::LABEL);
+        // Paper
+        let names: Vec<String> = self.caps_ref().map(|c| c.media.iter().map(|m| m.label.clone()).collect()).unwrap_or_default();
+        let cur = names.get(self.media_idx).cloned().unwrap_or_else(|| "–".into());
+        let before = self.media_idx;
+        style::row(ui, "Paper", |ui| {
+            egui::ComboBox::from_id_salt("media").width(ui.available_width()).icon(style::chevron_icon).selected_text(cur).show_ui(ui, |ui| {
+                for (i, n) in names.iter().enumerate() {
+                    ui.selectable_value(&mut self.media_idx, i, n);
+                }
+            });
+        });
+        if self.media_idx != before {
+            self.per_sheet = None;
+            self.fix_size();
+            self.apply_profile_for_paper(ctx);
+            self.prefs_dirty = true;
+        }
+        // Print size
         self.fix_size();
         let avail = self.avail();
         let (papers, img) = (self.papers(), self.dims().unwrap_or((2, 3)));
         let name = |s: Size, n: usize| papers.as_ref().map(|p| sheet::label(s, n, p, img)).unwrap_or_default();
         let cur = avail.iter().find(|a| a.0 == self.size).map(|a| name(a.0, a.1)).unwrap_or_default();
         let before = self.size;
-        egui::ComboBox::from_id_salt("size").width(SIDEBAR - 24.0).selected_text(cur).show_ui(ui, |ui| {
-            for (s, n) in &avail {
-                ui.selectable_value(&mut self.size, *s, name(*s, *n));
-            }
+        style::row(ui, "Print size", |ui| {
+            egui::ComboBox::from_id_salt("size").width(ui.available_width()).icon(style::chevron_icon).selected_text(cur).show_ui(ui, |ui| {
+                for (s, n) in &avail {
+                    ui.selectable_value(&mut self.size, *s, name(*s, *n));
+                }
+            });
         });
         if self.size != before {
             self.per_sheet = None;
             self.prefs_dirty = true;
         }
-        // Fixed height whether or not the question shows, so the sidebar does not jump.
+        // The shape question: a full-width block of fixed height that is always there (dimmed when the photo already
+        // has the print's shape), so the sidebar never jumps.
         let note = self.shape_note();
-        ui.scope(|ui| {
-            ui.set_min_height(66.0);
-            if let Some(n) = note {
-                ui.label(n);
-                for (w, t) in [(false, "Crop to fill"), (true, "Show the whole photo")] {
-                    if ui.radio_value(&mut self.whole, w, t).changed() {
-                        self.prefs_dirty = true;
-                    }
-                }
-            }
-        });
-        let max_n = self.plan_sheet().map(|s| s.max_n).unwrap_or(1);
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(max_n > 1, |ui| {
-                ui.label("Per sheet");
-                let mut n = self.per_sheet.unwrap_or(max_n).clamp(1, max_n);
-                if ui.add(egui::DragValue::new(&mut n).range(1..=max_n)).changed() {
-                    self.per_sheet = (n < max_n).then_some(n);
+        let (block, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 74.0), Sense::hover());
+        ui.painter().rect_filled(block, 8, style::WELL);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(block.shrink(10.0)), |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let txt = note.unwrap_or(if self.img.is_some() { "Your photo has the same shape as this print." } else { "Open a photo to see how it fits this print." });
+            ui.add(egui::Label::new(RichText::new(txt).size(12.5).color(if note.is_some() { style::FG } else { style::LABEL })).truncate());
+            ui.add_enabled_ui(note.is_some(), |ui| {
+                if style::segmented(ui, &mut self.whole, &[(false, "Crop to fill"), (true, "Show the whole photo")]) {
                     self.prefs_dirty = true;
                 }
-                ui.label(RichText::new(if max_n > 1 { format!("up to {max_n}") } else { "one print".into() }).weak());
             });
         });
-        let fill = self.size != Size::Original && !self.show_whole();
-        ui.horizontal(|ui| {
-            ui.scope(|ui| {
-                if !fill {
-                    ui.set_invisible();
-                }
-                ui.label("Zoom");
-                ui.add(egui::Slider::new(&mut self.crop.zoom, 1.0..=8.0).logarithmic(true).show_value(false));
-                if ui.button("Reset").clicked() {
+        // Zoom: always there, dimmed when there is nothing to zoom.
+        let fill = self.size != Size::Original && !self.show_whole() && self.img.is_some();
+        ui.add_enabled_ui(fill, |ui| {
+            ui.set_opacity(if fill { 1.0 } else { 0.4 });
+            style::row(ui, "Zoom", |ui| {
+                let w = ui.available_width() - 38.0 - 12.0;
+                style::slider(ui, &mut self.crop.zoom, 1.0..=8.0, w);
+                ui.add_space(4.0);
+                let pct = format!("{:.0}%", self.crop.zoom * 100.0);
+                let r = ui.add_sized([38.0, style::H], egui::Label::new(RichText::new(pct).color(style::FG2)).sense(Sense::click()).halign(egui::Align::Max));
+                if r.on_hover_text("Reset the zoom").clicked() {
                     self.crop = Crop::default();
+                }
+            });
+        });
+        // Per sheet
+        let max_n = self.plan_sheet().map(|s| s.max_n).unwrap_or(1);
+        style::row(ui, "Per sheet", |ui| {
+            ui.add_enabled_ui(max_n > 1, |ui| {
+                let mut n = self.per_sheet.unwrap_or(max_n).clamp(1, max_n);
+                let r = egui::ComboBox::from_id_salt("per_sheet").width(ui.available_width()).icon(style::chevron_icon).selected_text(n.to_string()).show_ui(ui, |ui| {
+                    let mut changed = false;
+                    for k in 1..=max_n {
+                        changed |= ui.selectable_value(&mut n, k, k.to_string()).changed();
+                    }
+                    changed
+                });
+                let hint = if max_n > 1 { format!("up to {max_n}") } else { "one print".into() };
+                let rect = r.response.rect;
+                ui.painter().text(egui::pos2(rect.right() - 24.0, rect.center().y), egui::Align2::RIGHT_CENTER, hint, style::body(12.0), style::LABEL.gamma_multiply(if max_n > 1 { 1.0 } else { 0.7 }));
+                if r.inner == Some(true) {
+                    self.per_sheet = (n < max_n).then_some(n);
+                    self.prefs_dirty = true;
                 }
             });
         });
         let ppi = self.px_sheet(self.dpi()).map(|p| layout::effective_ppi(&p.layout, self.dpi()));
         let (txt, col) = match ppi {
-            Some(p) if p < LOW_PPI => (format!("{p:.0} ppi at this size: low, the print may look soft"), Color32::from_rgb(230, 150, 70)),
-            Some(p) => (format!("{p:.0} ppi at this size"), ui.visuals().text_color()),
-            None => ("Resolution: open a photo and pick a printer".into(), ui.visuals().weak_text_color()),
+            Some(p) if p < LOW_PPI => (format!("{p:.0} ppi at this size: low, the print may look soft"), style::WARN),
+            Some(p) => (format!("{p:.0} ppi at this size"), style::LABEL),
+            None => ("Resolution: open a photo and pick a printer".into(), style::LABEL),
         };
-        fixed(ui, 18.0, egui::Label::new(RichText::new(txt).color(col)).truncate());
-    }
-
-    fn section_border(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        ui.label(RichText::new("Border").strong());
+        ui.add_space(-8.0);
+        style::note(ui, &txt, col, 16.0, false);
+        // Border
         let fixed_size = self.size.fixed();
-        ui.add_enabled_ui(!fixed_size, |ui| {
-            ui.horizontal(|ui| {
-                for (b, n) in [(Border::None, "None"), (Border::Thin, "Thin"), (Border::Wide, "Wide")] {
-                    if ui.selectable_value(&mut self.border, b, n).changed() {
-                        self.prefs_dirty = true;
-                    }
+        style::row(ui, "Border", |ui| {
+            ui.add_enabled_ui(!fixed_size, |ui| {
+                if style::segmented(ui, &mut self.border, &[(Border::None, "None"), (Border::Thin, "Thin"), (Border::Wide, "Wide")]) {
+                    self.prefs_dirty = true;
                 }
             });
         });
-        let note = if fixed_size { "A set print size leaves its own white space." } else { "" };
-        fixed(ui, 16.0, egui::Label::new(RichText::new(note).weak().small()).truncate());
-    }
-
-    fn section_marks(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
+        // Cut marks
         let s = self.plan_sheet();
         let mut on = s.as_ref().is_some_and(|s| s.marks_on);
         let asked = self.marks.unwrap_or(s.as_ref().is_some_and(|s| s.cells.len() > 1));
-        if ui.checkbox(&mut on, "Cut marks").changed() {
-            self.marks = Some(on);
-            self.prefs_dirty = true;
-        }
-        let note = if asked && s.as_ref().is_some_and(|s| !s.marks_fit) { "No room for cut marks at this size." } else { "" };
-        fixed(ui, 16.0, egui::Label::new(RichText::new(note).weak().small()).truncate());
+        style::row(ui, "", |ui| {
+            if style::checkbox(ui, &mut on, "Cut marks").changed() {
+                self.marks = Some(on);
+                self.prefs_dirty = true;
+            }
+        });
+        // One line, always there, for whichever of the two notes applies.
+        let note = if fixed_size {
+            "A set print size leaves its own white space."
+        } else if asked && s.as_ref().is_some_and(|s| !s.marks_fit) {
+            "No room for cut marks at this size."
+        } else {
+            ""
+        };
+        ui.add_space(-8.0);
+        style::note(ui, note, style::LABEL, 16.0, false);
     }
 
     fn section_color(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        ui.label(RichText::new("Profile").strong());
+        Self::group(ui, "Colour", "", style::LABEL);
         let none = "None (printer's own colour)";
         let sel_name = self.profile.and_then(|i| self.prof_desc.get(i).cloned()).unwrap_or_else(|| none.into());
         let mut pick: Option<Option<usize>> = None;
         let mut add = false;
-        egui::ComboBox::from_id_salt("profile").width(SIDEBAR - 24.0).selected_text(sel_name).show_ui(ui, |ui| {
-            if ui.selectable_label(self.profile.is_none(), none).clicked() {
-                pick = Some(None);
-            }
-            for (i, d) in self.prof_desc.iter().enumerate() {
-                if ui.selectable_label(self.profile == Some(i), d).clicked() {
-                    pick = Some(Some(i));
+        style::row(ui, "Profile", |ui| {
+            egui::ComboBox::from_id_salt("profile").width(ui.available_width()).icon(style::chevron_icon).selected_text(sel_name).show_ui(ui, |ui| {
+                if ui.selectable_label(self.profile.is_none(), none).clicked() {
+                    pick = Some(None);
                 }
-            }
-            ui.separator();
-            if ui.selectable_label(false, "Add profile…").clicked() {
-                add = true;
-            }
+                for (i, d) in self.prof_desc.iter().enumerate() {
+                    if ui.selectable_label(self.profile == Some(i), d).clicked() {
+                        pick = Some(Some(i));
+                    }
+                }
+                ui.separator();
+                if ui.selectable_label(false, "Add profile…").clicked() {
+                    add = true;
+                }
+            });
         });
         let ctx = ui.ctx().clone();
         if let Some(p) = pick {
@@ -1009,23 +1058,20 @@ impl App {
             Some(p) => format!("{}: {}", self.printer_icc.as_ref().map(|(n, _)| n.as_str()).unwrap_or(""), p.reason),
             None => "Open a photo to see the color plan".into(),
         };
-        fixed(ui, 18.0, egui::Label::new(RichText::new(src).weak()).truncate());
-        fixed(ui, 56.0, egui::Label::new(status).wrap());
-        let has = self.printer_icc.is_some();
+        ui.add_space(-6.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        style::note(ui, &status, style::FG2, 16.0, false);
+        style::note(ui, &src, style::LABEL, 16.0, false);
+        ui.spacing_mut().item_spacing.y = style::GAP;
         if self.caps_ref().and_then(cups::pick_format) == Some("image/jpeg") {
-            ui.label(RichText::new("This printer only accepts JPEG; sending quality 98.").small().weak());
+            style::note(ui, "This printer only accepts JPEG; sending quality 98.", style::LABEL, 16.0, false);
         }
-        if ui.add_enabled(has, egui::Checkbox::new(&mut self.soft_proof, "Soft proof (preview through printer profile)")).changed() {
-            self.refresh_color(&ui.ctx().clone(), false, true);
-        }
-    }
-
-    fn section_copies(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Copies").strong());
-            ui.add(egui::DragValue::new(&mut self.copies).range(1..=99));
-            ui.label(RichText::new("sheets").weak());
+        let has = self.printer_icc.is_some();
+        style::row(ui, "Soft proof", |ui| {
+            let r = ui.add_enabled_ui(has, |ui| style::switch(ui, &mut self.soft_proof)).inner;
+            if r.on_hover_text("Preview through the printer profile").on_disabled_hover_text("Choose a printer profile to preview through it").changed() {
+                self.refresh_color(&ui.ctx().clone(), false, true);
+            }
         });
     }
 
@@ -1037,23 +1083,26 @@ impl App {
                 egui::Spinner::new().size(28.0).paint_at(ui, egui::Rect::from_center_size(avail.center() - egui::vec2(0.0, 30.0), egui::vec2(28.0, 28.0)));
                 ui.ctx().request_repaint();
             }
-            ui.painter().text(avail.center(), Align2::CENTER_CENTER, if self.busy.is_some() { "Working…" } else { "Open a photo (or drop one here) and choose a printer" }, egui::FontId::proportional(16.0), ui.visuals().weak_text_color());
+            let msg = if self.busy.is_some() { "Working…" } else if self.img.is_none() { "Drop a photo here, or Open photo…" } else { "Choose a printer" };
+            ui.painter().text(avail.center(), Align2::CENTER_CENTER, msg, style::body(15.0), style::FG2);
             return;
         };
         let lay = px.layout.clone();
         let frame_t = Tm::start("frame");
         let (pw, ph) = (lay.page_px.0 as f32, lay.page_px.1 as f32);
-        let s = ((avail.width() - 48.0) / pw).min((avail.height() - 48.0) / ph).max(0.05);
-        let page = egui::Rect::from_center_size(avail.center(), egui::vec2(pw * s, ph * s));
+        // The sheet and the Rotate button under it are centred together, with a generous surround.
+        let under = 28.0 + style::H;
+        let s = ((avail.width() * 0.72) / pw).min((avail.height() - 96.0 - under) / ph).max(0.05);
+        let page = egui::Rect::from_center_size(avail.center() - egui::vec2(0.0, under / 2.0), egui::vec2(pw * s, ph * s));
         let resp = ui.interact(page, ui.make_persistent_id("page"), Sense::click_and_drag());
         let p = ui.painter_at(avail);
-        p.rect_filled(page.translate(egui::vec2(0.0, 4.0)).expand(2.0), 4.0, Color32::from_black_alpha(90));
-        p.rect_filled(page, 0.0, Color32::WHITE);
+        p.add(egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(90) }.as_shape(page, 1));
+        p.rect_filled(page, 1, style::PAPER);
         let to_screen = |x: usize, y: usize, w: usize, h: usize| egui::Rect::from_min_size(page.min + egui::vec2(x as f32, y as f32) * s, egui::vec2(w as f32, h as f32) * s);
         let (px0, py0, pwid, phei) = lay.printable;
         if px0 > 0 || py0 > 0 || pwid < lay.page_px.0 || phei < lay.page_px.1 {
             // The printer cannot print on the grey edge.
-            let grey = Color32::from_gray(222);
+            let grey = Color32::from_rgb(0xe4, 0xe4, 0xe2);
             let pr = to_screen(px0, py0, pwid, phei);
             for r in [egui::Rect::from_min_max(page.min, egui::pos2(page.max.x, pr.top())), egui::Rect::from_min_max(egui::pos2(page.min.x, pr.bottom()), page.max), egui::Rect::from_min_max(egui::pos2(page.min.x, pr.top()), egui::pos2(pr.left(), pr.bottom())), egui::Rect::from_min_max(egui::pos2(pr.right(), pr.top()), egui::pos2(page.max.x, pr.bottom()))] {
                 p.rect_filled(r, 0.0, grey);
@@ -1092,8 +1141,12 @@ impl App {
         let cell = hover.and_then(|h| frames.iter().position(|f| f.contains(h))).unwrap_or(0);
         let frame = frames[0];
         let dw = lay.dest.2;
+        // The trim line: a quiet dash with a faint light outline so it reads on both paper and photo.
         for f in &frames {
-            p.rect_stroke(*f, 0.0, Stroke::new(if frames.len() > 1 { 1.0 } else { 2.0 }, self.accent), StrokeKind::Inside);
+            let r = f.shrink(0.5);
+            p.rect_stroke(r.expand(1.0), 0.0, Stroke::new(1.0, Color32::from_white_alpha(40)), StrokeKind::Middle);
+            let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+            p.add(egui::Shape::dashed_line(&pts, Stroke::new(1.0, Color32::from_black_alpha(56)), 3.0, 2.0));
         }
         let can_crop = self.size != Size::Original && !self.show_whole();
         if can_crop && resp.dragged() {
@@ -1133,8 +1186,13 @@ impl App {
         }
         let _ = frame;
         if self.busy.is_some() {
-            egui::Spinner::new().paint_at(ui, egui::Rect::from_min_size(avail.left_top() + egui::vec2(12.0, 12.0), egui::vec2(20.0, 20.0)));
+            egui::Spinner::new().paint_at(ui, egui::Rect::from_min_size(avail.right_top() + egui::vec2(-32.0, 12.0), egui::vec2(20.0, 20.0)));
             ctx.request_repaint();
+        }
+        let rot = egui::Rect::from_center_size(egui::pos2(page.center().x, page.bottom() + 28.0 + style::H / 2.0), egui::vec2(112.0, style::H));
+        let r = ui.scope_builder(egui::UiBuilder::new().max_rect(rot), |ui| style::button(ui, rot.size(), "Rotate 90°", style::body(13.0), Color32::from_black_alpha(46), None, style::FG2, Some(style::rotate))).inner;
+        if r.clicked() {
+            self.rotate();
         }
         if resp.dragged() || ui.input(|i| i.smooth_scroll_delta.y != 0.0) {
             frame_t.done();
@@ -1142,14 +1200,19 @@ impl App {
     }
 }
 
+/// Frames to wait before a screenshot (`PRINTCRAFT_SHOT_FRAMES`, so a script can resize the window first).
+fn shot_frames() -> u32 {
+    std::env::var("PRINTCRAFT_SHOT_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(40)
+}
+
 impl App {
     /// Developer aid: `PRINTCRAFT_SCREENSHOT=/path.png` saves the window once it has settled, then exits.
     fn screenshot_if_asked(&mut self, ctx: &egui::Context) {
-        let ready = self.tex.is_some() && self.caps_ref().is_some();
+        let ready = (self.tex.is_some() || std::env::var_os("PRINTCRAFT_SHOT_EMPTY").is_some()) && self.caps_ref().is_some();
         let Some((path, frames)) = &mut self.shot else { return };
         *frames += 1;
         ctx.request_repaint();
-        if *frames == 40 && ready {
+        if *frames == shot_frames() && ready {
             let path = path.clone();
             ctx.request_screenshot(move |img| {
                 let mut out = Vec::new();
@@ -1164,7 +1227,7 @@ impl App {
                 let _ = std::fs::write(&path, out);
                 std::process::exit(0);
             });
-        } else if *frames == 40 {
+        } else if *frames == shot_frames() {
             *frames = 0;
         }
     }
@@ -1190,8 +1253,9 @@ impl eframe::App for App {
             self.calib_open = true;
         }
         self.calibration_window(&ctx);
-        egui::Panel::right("sidebar").exact_size(SIDEBAR).resizable(false).show(ui, |ui| self.sidebar(ui));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(ui.visuals().extreme_bg_color)).show(ui, |ui| self.canvas(ui));
+        let side = egui::Frame::new().fill(style::SIDE).inner_margin(egui::Margin::symmetric(style::PAD as i8, 0)).stroke(Stroke::new(1.0, style::EDGE));
+        egui::Panel::right("sidebar").exact_size(style::SIDEBAR).resizable(false).show_separator_line(false).frame(side).show(ui, |ui| self.sidebar(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(style::PREVIEW)).show(ui, |ui| self.canvas(ui));
     }
 }
 

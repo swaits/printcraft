@@ -72,10 +72,13 @@ checks a `.icc`/`.icm` file (it must be an RGB printer profile; otherwise a plai
 `~/.local/share/printcraft/profiles/`. The choice is remembered per printer and paper. The first time, a profile whose file name
 matches the printer's queue name or make-and-model (for example `Canon_SELPHY_CP1500.icc`) is used as the default.
 
-## Run, theme and files
+## Run, look and files
 
-`printcraft photo.jpg`, drag and drop, or the Open button. If `~/.config/omarchy/current/theme/colors.toml`
-exists, its background, foreground and accent colors are used.
+`printcraft photo.jpg`, drag and drop, or the Open button.
+
+The window uses its own neutral greys (a mid-grey surround, a dark grey sidebar, no accent colour) and no longer
+follows the desktop (Omarchy) theme: a tinted surround shifts how the colours of a photo are judged. All text is set
+in Inter (Regular and SemiBold), bundled in `assets/fonts/` under the SIL Open Font License (`assets/fonts/OFL.txt`).
 
 ## USB printers
 
@@ -111,4 +114,4 @@ those pixels; printing still converts every pixel exactly (linear-light Lanczos,
 
 After cloning run `git config core.hooksPath scripts/hooks`: the pre-push hook runs `cargo test` and `scripts/check-latency.sh` (instruction-count limits on open, proxy, rotate and crop-frame in `benches/hot.rs`) and blocks the push if either fails.
 
-Screenshots are always rendered offscreen: `PRINTCRAFT_SCREENSHOT=out.png printcraft [photo]` runs the real UI without a window, display server or GPU (egui driven by hand, triangles rasterized on the CPU in `src/offscreen.rs`), so taking one can never open a window on anyone's screen and works with `WAYLAND_DISPLAY` and `DISPLAY` unset. `PRINTCRAFT_WINDOW=WxH` sets the logical size (default 1280x960), `PRINTCRAFT_SCALE` the pixels per point (default 1), `PRINTCRAFT_SHOT_EMPTY=1` shoots the no-photo state. It is a close approximation, not pixel-identical to the GPU renderer (hairline edges can show tiny gaps, and very thin glyphs such as a hyphen can drop out).
+Screenshots are always rendered offscreen: `PRINTCRAFT_SCREENSHOT=out.png printcraft [photo]` runs the real UI without a window, display server or GPU (egui driven by hand, triangles rasterized on the CPU in `src/offscreen.rs`), so taking one can never open a window on anyone's screen and works with `WAYLAND_DISPLAY` and `DISPLAY` unset. `PRINTCRAFT_WINDOW=WxH` sets the logical size (default 1280x860), `PRINTCRAFT_SCALE` the pixels per point (default 1), `PRINTCRAFT_SHOT_EMPTY=1` shoots the no-photo state. It is a close approximation, not pixel-identical to the GPU renderer (hairline edges can show tiny gaps, and very thin glyphs such as a hyphen can drop out).

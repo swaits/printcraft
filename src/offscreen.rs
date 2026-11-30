@@ -48,7 +48,7 @@ fn paint(img: &mut [[f32; 4]], (w, h): (usize, usize), prims: &[epaint::ClippedP
                     let l0 = ((p[1].0 - px) * (p[2].1 - py) - (p[2].0 - px) * (p[1].1 - py)) / area;
                     let l1 = ((p[2].0 - px) * (p[0].1 - py) - (p[0].0 - px) * (p[2].1 - py)) / area;
                     let l2 = 1.0 - l0 - l1;
-                    if l0 < 0.0 || l1 < 0.0 || l2 < 0.0 {
+                    if l0 < -1e-4 || l1 < -1e-4 || l2 < -1e-4 {
                         continue;
                     }
                     let u = l0 * v[0].uv.x + l1 * v[1].uv.x + l2 * v[2].uv.x;
@@ -73,7 +73,7 @@ fn paint(img: &mut [[f32; 4]], (w, h): (usize, usize), prims: &[epaint::ClippedP
 
 /// Runs the app until a photo and printer are ready (or the empty state has settled), then writes the PNG and returns.
 pub fn screenshot(path: &str, arg: Option<std::path::PathBuf>) -> Result<(), String> {
-    let (ww, wh) = std::env::var("PRINTCRAFT_WINDOW").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))).unwrap_or((1280.0, 960.0));
+    let (ww, wh) = std::env::var("PRINTCRAFT_WINDOW").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))).unwrap_or((1280.0, 860.0));
     let ppp: f32 = std::env::var("PRINTCRAFT_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
     let ctx = egui::Context::default();
     ctx.set_pixels_per_point(ppp);
@@ -115,7 +115,9 @@ pub fn screenshot(path: &str, arg: Option<std::path::PathBuf>) -> Result<(), Str
             settled += 1;
         }
         if settled >= 30 || start.elapsed() > Duration::from_secs(60) {
-            img.iter_mut().for_each(|p| *p = [0.0; 4]);
+            // Start from the window's clear colour, as a GPU frame does, so anti-aliased panel edges blend with it.
+            let bg = ctx.global_style().visuals.panel_fill;
+            img.iter_mut().for_each(|p| *p = [bg.r() as f32, bg.g() as f32, bg.b() as f32, 255.0]);
             let prims = ctx.tessellate(out.shapes, ppp);
             paint(&mut img, size, &prims, &texs, ppp);
             break;
