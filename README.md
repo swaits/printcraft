@@ -1,6 +1,6 @@
 # PrintCraft
 
-A small desktop app for printing photos on Linux (egui, Rust). Open a PNG, TIFF or JPEG, choose a print size,
+A small desktop app for printing photos on Linux (egui, Rust). Open a PNG, TIFF, JPEG, HEIC or AVIF photo, choose a print size,
 and print it with careful color management. No printer driver packages are needed: PrintCraft talks IPP.
 
 ## What it does
@@ -51,8 +51,17 @@ would receive and prints the job attributes; nothing is sent. The last printer a
 
 ## Color pipeline
 
-1. Read the embedded ICC profile (PNG iCCP, also cICP/sRGB, and gAMA/cHRM only when there is no profile; TIFF tag 34675;
-   JPEG APP2, multi-segment). Untagged means sRGB. 8- and 16-bit input is kept at 16 bit.
+1. Decide the source color in one place (`src/source.rs`), then keep the pixels at 16 bit (8- and 16-bit input; HEIC/AVIF 10/12-bit
+   are widened). Order: an embedded ICC profile (PNG iCCP, TIFF tag 34675, JPEG APP2 multi-segment, HEIC/AVIF ICC) wins, except that
+   a PNG cICP chunk takes precedence over iCCP (PNG 3rd edition); then code points (PNG cICP, HEIF/AVIF nclx: BT.709/sRGB, Display
+   P3, BT.2020 SDR); then PNG sRGB, then gAMA/cHRM only when nothing else is present; then, for a JPEG without a profile, EXIF
+   (ColorSpace 0xFFFF with Interoperability index R03 is Adobe RGB 1998, built in code; ColorSpace 1 is sRGB). Anything else is
+   untagged = sRGB. Gray photos with a gray ICC profile are converted through it (untagged gray is sRGB gray). CMYK JPEGs (Adobe
+   APP14 inverted ink handled) are converted through their embedded CMYK profile; without one a plain conversion is used and the
+   Photo line says the colors are approximate. HEIC/HEIF/AVIF are decoded by the system libheif, which applies the image's own
+   rotation/mirroring (EXIF orientation is applied to PNG, JPEG and TIFF only). PQ and HLG (HDR) photos are refused with a plain
+   message. A profile that is damaged or the wrong kind (gray or CMYK on an RGB photo) never aborts the load: the photo is treated as
+   sRGB and the status says "This photo's color information is damaged; treating it as standard sRGB."
 2. LittleCMS (statically linked) converts to a linear wide-gamut working space in floating point; the image is
    resampled there (Lanczos3) to the print pixel size (paper size x printer resolution).
 3. With a printer profile: relative colorimetric with black point compensation, unless more than 5% of pixels are
@@ -99,12 +108,14 @@ with `cupsfilter` (no printing) that such a page reaches the driver's spool pixe
 
 ## Build
 
-`cargo build --release` (needs a C compiler for the bundled LittleCMS). `cargo test` includes an end-to-end test
+`cargo build --release` (needs a C compiler for the bundled LittleCMS, and libheif with its development files and pkg-config, e.g. `libheif` on Arch,
+`libheif-dev` on Debian). HEIC/HEIF/AVIF photos are read through the system libheif at run time (dynamic link); AVIF and HEVC need the
+libheif AV1/HEVC decoder plugins (on Arch `libheif` pulls them in). The tests encode HEIC/AVIF fixtures, so they need libheif's x265 and AV1 encoders. `cargo test` includes an end-to-end test
 against CUPS's `ippeveprinter` when it is installed.
 
 ## Limits
 
-EXIF orientation is not applied. Gray ICC profiles and CMYK files are not supported. Printing to a CUPS queue
+16-bit gray JPEG (lossless/12-bit) is decoded but untested; CMYK TIFF is not supported; HDR (PQ/HLG) photos are refused. Printing to a CUPS queue
 (rather than straight to the printer) is implemented but has only been tested against `ippeveprinter`.
 
 Preview speed: the preview proxy is built by averaging the photo down to about the canvas size first and color-converting only
