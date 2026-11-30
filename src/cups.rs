@@ -18,8 +18,19 @@ pub struct Printer {
     /// IPP endpoint (a CUPS queue or a printer's own address).
     pub uri: String,
     pub make_model: String,
+    /// The queue's description (CUPS `printer-info`), when one is set.
+    pub info: String,
     pub uuid: Option<String>,
     pub cups_queue: bool,
+}
+
+impl Printer {
+    /// What the Printer dropdown shows: the description when set, else the make and model, else the queue name with
+    /// its underscores read as spaces. (Settings keys use the uuid or `name`, never this.)
+    pub fn label(&self) -> String {
+        let t = |s: &str| s.trim().to_string();
+        [t(&self.info), t(&self.make_model)].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| self.name.replace('_', " "))
+    }
 }
 
 /// One media size (hundredths of a millimetre, device-native portrait).
@@ -249,7 +260,7 @@ pub fn probe(printer_uri: &str) -> Option<Printer> {
 
 /// `probe` with a whole-request timeout.
 pub fn probe_with(printer_uri: &str, timeout: Duration) -> Option<Printer> {
-    let op = IppOperationBuilder::get_printer_attributes(uri(printer_uri).ok()?).attributes(["printer-name", "printer-make-and-model", "printer-uuid"]).build().ok()?;
+    let op = IppOperationBuilder::get_printer_attributes(uri(printer_uri).ok()?).attributes(["printer-name", "printer-info", "printer-make-and-model", "printer-uuid"]).build().ok()?;
     let resp = send(printer_uri, timeout, op).ok()?;
     if !resp.header().status_code().is_success() {
         return None;
@@ -258,7 +269,7 @@ pub fn probe_with(printer_uri: &str, timeout: Duration) -> Option<Printer> {
     let s = |n: &str| g.get(n).and_then(|a| strs(a.value()).into_iter().next());
     let make_model = s("printer-make-and-model").unwrap_or_default();
     let name = s("printer-name").filter(|n| !n.is_empty()).unwrap_or_else(|| make_model.clone());
-    Some(Printer { name, uri: printer_uri.to_string(), make_model, uuid: s("printer-uuid"), cups_queue: false })
+    Some(Printer { name, uri: printer_uri.to_string(), make_model, info: s("printer-info").unwrap_or_default(), uuid: s("printer-uuid"), cups_queue: false })
 }
 
 pub fn get_caps(printer_uri: &str) -> Result<Caps, String> {
@@ -272,7 +283,7 @@ pub fn list_cups_queues() -> Result<Vec<Printer>, String> {
     let mut req = ipp::operation::cups::CupsGetPrinters::new().into_ipp_request();
     let attr = IppAttribute::with_name(
         "requested-attributes",
-        IppValue::Array(["printer-name", "printer-make-and-model", "printer-uuid", "printer-uri-supported"].iter().filter_map(|s| IppValue::new_keyword(*s).ok()).collect()),
+        IppValue::Array(["printer-name", "printer-info", "printer-make-and-model", "printer-uuid", "printer-uri-supported"].iter().filter_map(|s| IppValue::new_keyword(*s).ok()).collect()),
     )
     .map_err(|e| e.to_string())?;
     req.attributes_mut().add(DelimiterTag::OperationAttributes, attr);
@@ -282,7 +293,7 @@ pub fn list_cups_queues() -> Result<Vec<Printer>, String> {
         let s = |n: &str| g.get(n).and_then(|a| strs(a.value()).into_iter().next());
         let Some(name) = s("printer-name") else { continue };
         let uuid = s("printer-uuid");
-        out.push(Printer { uri: format!("{CUPS_URI}/printers/{name}"), name, make_model: s("printer-make-and-model").unwrap_or_default(), uuid, cups_queue: true });
+        out.push(Printer { uri: format!("{CUPS_URI}/printers/{name}"), name, make_model: s("printer-make-and-model").unwrap_or_default(), info: s("printer-info").unwrap_or_default(), uuid, cups_queue: true });
     }
     Ok(out)
 }

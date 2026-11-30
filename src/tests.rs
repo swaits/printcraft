@@ -879,11 +879,23 @@ mod calibrated_selphy {
     #[test]
     fn old_remembered_size_words_resolve() {
         use crate::sheet::Size;
-        for (k, want) in [("original", Size::Original), ("full", Size::Full), ("square", Size::Square)] {
+        for (k, want) in [("original", Size::Full), ("full", Size::Full), ("square", Size::Square)] {
             for img in [(1800, 1200), (1200, 1800)] {
                 let (_, c) = job::restore(&caps(), &prefs(k), img, None).unwrap();
                 assert_eq!(c.size, want, "{k} {img:?}");
             }
         }
+    }
+
+    /// A remembered "photo's own shape" shows as the whole sheet when they are the same size, and stays otherwise.
+    #[test]
+    fn remembered_own_shape_follows_the_whole_sheet_through_restore() {
+        use crate::sheet::Size;
+        let (_, c) = job::restore(&caps(), &prefs("original"), (1800, 1200), None).unwrap();
+        assert_eq!(c.size, Size::Full, "3:2 on the calibrated card");
+        let (_, c) = job::restore(&caps(), &prefs("original"), (1600, 1200), None).unwrap();
+        assert_eq!(c.size, Size::Original, "4:3 keeps its own shape");
+        let (_, c) = job::restore(&caps(), &prefs("original"), (1800, 1200), Some("original")).unwrap();
+        assert_eq!(c.size, Size::Full, "an explicit own shape resolves too");
     }
 }

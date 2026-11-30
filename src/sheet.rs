@@ -258,7 +258,45 @@ pub fn available_in(papers: &[Paper], img: (usize, usize)) -> Vec<(Size, usize)>
     v.push((Size::Original, 1));
     v.push((Size::Square, 1));
     v.extend(std);
+    if own_shape_twin(&v, papers, img).is_some() {
+        v.retain(|a| a.0 != Size::Original);
+    }
     v
+}
+
+/// Two entries are "the same size" when each dimension is within this share of the other. (The owner asked for 2%,
+/// but a 3:2 photo on the Selphy's calibrated card is 2.2% short of the sheet's height and must count as the sheet.)
+const SAME_SIZE_TOL: f64 = 0.03;
+
+/// The print (width, height) in mm that `s` comes out as on this paper.
+fn cell_mm(s: Size, papers: &[Paper], img: (usize, usize)) -> (f64, f64) {
+    let p = papers[pick_paper(papers, s, img)];
+    let c = plan(&Input { sheet: p.0, margins: p.1, border: Border::None, size: s, img, count: None, marks: None, bleed: 0.0 }).cells[0];
+    (c.w, c.h)
+}
+
+/// The whole-sheet (else square) entry in `offered` that the photo's own shape comes out the same size as, if any:
+/// then "photo's own shape" would only repeat it.
+fn own_shape_twin(offered: &[(Size, usize)], papers: &[Paper], img: (usize, usize)) -> Option<Size> {
+    let o = cell_mm(Size::Original, papers, img);
+    let same = |s: Size| {
+        let c = cell_mm(s, papers, img);
+        (c.0 / o.0 - 1.0).abs() <= SAME_SIZE_TOL && (c.1 / o.1 - 1.0).abs() <= SAME_SIZE_TOL
+    };
+    [Size::Full, Size::Square].into_iter().find(|&s| offered.iter().any(|a| a.0 == s) && same(s))
+}
+
+/// A remembered size as it is offered now: itself when listed, the whole-sheet (or square) entry when it is a
+/// remembered "photo's own shape" that duplicates that entry, otherwise `None`.
+pub fn resolve_size(want: Size, papers: &[Paper], img: (usize, usize)) -> Option<Size> {
+    let avail = available_in(papers, img);
+    if avail.iter().any(|a| a.0 == want) {
+        return Some(want);
+    }
+    if want == Size::Original {
+        return own_shape_twin(&avail, papers, img);
+    }
+    None
 }
 
 /// What is chosen when nothing is remembered: the whole sheet when the paper is a standard photo size, else the
@@ -794,5 +832,47 @@ mod tests {
         let (x2, y2, _, _) = px.cells[1];
         assert_eq!(page[((y2 + 3) * pw + x2 + 3) * 3], 7);
         assert!(page.chunks(3).any(|p| p == [0, 0, 0]), "marks drawn");
+    }
+
+    const CAL_CARD: (f64, f64) = (100.5, 147.5);
+
+    #[test]
+    fn own_shape_is_not_offered_when_it_is_the_whole_sheet() {
+        for sheet in [SELPHY, CAL_CARD] {
+            for img in [(3000, 2000), (2000, 3000)] {
+                let a = available_in(&papers_of(sheet, img), img);
+                assert!(a.iter().any(|x| x.0 == Size::Full), "{sheet:?}");
+                assert!(!a.iter().any(|x| x.0 == Size::Original), "{sheet:?} {img:?}: {a:?}");
+            }
+        }
+        // a different shape keeps it
+        let img = (4000, 3000);
+        assert!(available_in(&papers_of(SELPHY, img), img).iter().any(|x| x.0 == Size::Original));
+        // Letter has no whole-sheet entry, so a 3:2 photo keeps its own shape
+        let img = (3000, 2000);
+        assert!(available_in(&papers_of(LETTER, img), img).iter().any(|x| x.0 == Size::Original));
+    }
+
+    #[test]
+    fn square_photo_hides_the_own_shape_duplicate_of_the_square_entry() {
+        let img = (2000, 2000);
+        let a = available_in(&papers_of(SELPHY, img), img);
+        let o = cell_mm(Size::Original, &papers_of(SELPHY, img), img);
+        let q = cell_mm(Size::Square, &papers_of(SELPHY, img), img);
+        let dup = (o.0 / q.0 - 1.0).abs() <= SAME_SIZE_TOL && (o.1 / q.1 - 1.0).abs() <= SAME_SIZE_TOL;
+        assert!(dup, "{o:?} vs {q:?}");
+        assert!(!a.iter().any(|x| x.0 == Size::Original), "a square photo's own shape is the square entry");
+        assert!(a.iter().any(|x| x.0 == Size::Square));
+    }
+
+    #[test]
+    fn remembered_own_shape_resolves_to_the_twin_else_stays() {
+        let img = (3000, 2000);
+        let p = papers_of(CAL_CARD, img);
+        assert_eq!(resolve_size(Size::Original, &p, img), Some(Size::Full));
+        assert_eq!(resolve_size(Size::Square, &p, img), Some(Size::Square));
+        let img = (4000, 3000);
+        assert_eq!(resolve_size(Size::Original, &papers_of(SELPHY, img), img), Some(Size::Original));
+        assert_eq!(resolve_size(Size::Full, &papers_of(LETTER, img), img), None);
     }
 }

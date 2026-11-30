@@ -119,7 +119,7 @@ pub struct DryRun {
 /// The Print button's choices restored from `prefs` the way the app restores them when the printer's paper list
 /// arrives (the loaded paper wins), with `size` overriding the remembered print size. Returns the paper index too.
 pub fn restore(caps: &crate::cups::Caps, prefs: &crate::settings::PrinterPrefs, img: (usize, usize), size: Option<&str>) -> Result<(usize, Choices), String> {
-    use crate::sheet::{available_in, default_size, Border, Size};
+    use crate::sheet::{default_size, Border, Size};
     let by_size = |s: Option<(i32, i32)>| s.and_then(|s| caps.media.iter().position(|m| (m.w, m.h) == s));
     let remembered = by_size(prefs.paper.as_deref().and_then(|p| p.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))));
     let idx = by_size(caps.ready).or(by_size(caps.default_size)).or(remembered).unwrap_or(0);
@@ -130,9 +130,8 @@ pub fn restore(caps: &crate::cups::Caps, prefs: &crate::settings::PrinterPrefs, 
         Some(k) => Some(Size::from_key(k).ok_or(format!("unknown size {k}"))?),
         None => prefs.size.as_deref().and_then(Size::from_key),
     };
-    let avail = available_in(&papers, img);
     let mut per_sheet = if remembered == Some(idx) { prefs.per_sheet } else { None };
-    let size = match want.filter(|w| avail.iter().any(|a| a.0 == *w)) {
+    let size = match want.and_then(|w| crate::sheet::resolve_size(w, &papers, img)) {
         Some(s) => s,
         None => {
             per_sheet = None;

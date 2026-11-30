@@ -29,6 +29,7 @@ pub fn browse_mdns(wait: Duration) -> Vec<Printer> {
             name,
             uri: format!("http://{}:{}/{}", addr, info.get_port(), rp),
             make_model: info.get_property_val_str("ty").unwrap_or_default().to_string(),
+            info: String::new(),
             uuid,
             cups_queue: false,
         };

@@ -393,7 +393,7 @@ impl App {
         self.media_idx = loaded.or(remembered).or(Some(0)).unwrap_or(0);
         let same = remembered == Some(self.media_idx);
         self.whole = prefs.fit.as_deref() == Some("whole");
-        self.size = prefs.size.as_deref().and_then(Size::from_key).unwrap_or_else(|| self.default_size());
+        self.size = prefs.size.as_deref().and_then(Size::from_key).and_then(|k| self.resolve(k)).unwrap_or_else(|| self.default_size());
         self.per_sheet = if same { prefs.per_sheet } else { None };
         self.border = prefs.border.as_deref().map(Border::from_key).unwrap_or_default();
         self.marks = prefs.marks;
@@ -402,6 +402,11 @@ impl App {
         }
         self.fix_size();
         self.apply_profile_for_paper(ctx);
+    }
+
+    /// A remembered size as it is offered now (a remembered own shape that repeats the whole sheet becomes it).
+    fn resolve(&self, k: Size) -> Option<Size> {
+        sheet::resolve_size(k, &self.papers()?, self.dims().unwrap_or((2, 3)))
     }
 
     /// The print size must be one that still fits this paper and photo; otherwise the default for this paper.
@@ -684,12 +689,12 @@ impl App {
     fn section_printer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.separator();
         ui.label(RichText::new("Printer").strong());
-        let cur = self.sel.and_then(|i| self.printers.get(i)).map(|p| p.name.clone()).unwrap_or_else(|| if self.searching { "Looking for printers…".into() } else { "No printer found".into() });
+        let cur = self.sel.and_then(|i| self.printers.get(i)).map(|p| p.label()).unwrap_or_else(|| if self.searching { "Looking for printers…".into() } else { "No printer found".into() });
         let mut pick = None;
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("printer").width(SIDEBAR - 90.0).selected_text(cur).show_ui(ui, |ui| {
                 for (i, p) in self.printers.iter().enumerate() {
-                    if ui.selectable_label(self.sel == Some(i), &p.name).clicked() {
+                    if ui.selectable_label(self.sel == Some(i), p.label()).clicked() {
                         pick = Some(i);
                     }
                 }
@@ -1231,5 +1236,13 @@ mod tests {
         assert_eq!(match_profile(&profiles, &p("Canon-SELPHY-CP1500", "Canon SELPHY CP1500")), Some(1), "exact beats contained");
         assert_eq!(match_profile(&profiles, &p("Kitchen", "Canon SELPHY CP1300")), Some(2), "contained in make-and-model");
         assert_eq!(match_profile(&profiles, &p("Kitchen", "Brother HL-L2350DW")), None);
+    }
+
+    #[test]
+    fn printer_label_prefers_description_then_model_then_spaced_name() {
+        let mk = |name: &str, info: &str, model: &str| Printer { name: name.into(), info: info.into(), make_model: model.into(), ..Default::default() };
+        assert_eq!(mk("Canon_SELPHY_CP1500", "Canon SELPHY CP1500", "Canon X - Gutenprint").label(), "Canon SELPHY CP1500");
+        assert_eq!(mk("Canon_SELPHY_CP1500", "  ", "Canon SELPHY CP1500 model").label(), "Canon SELPHY CP1500 model");
+        assert_eq!(mk("Canon_SELPHY_CP1500", "", "").label(), "Canon SELPHY CP1500");
     }
 }
