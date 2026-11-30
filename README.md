@@ -68,6 +68,17 @@ USB printers that speak IPP-over-USB need `ipp-usb` on distributions that do not
 (Arch `sudo pacman -S ipp-usb`, Debian/Ubuntu `sudo apt install ipp-usb`, Fedora `sudo dnf install ipp-usb`),
 then unplug and replug the printer. PrintCraft shows a hint when it sees such a printer but no endpoint.
 
+### Canon SELPHY (Gutenprint)
+
+A SELPHY mishandles driverless IPP-over-USB, so it is driven through a Gutenprint CUPS queue instead (install Gutenprint:
+Arch `sudo pacman -S gutenprint`, Debian/Ubuntu `sudo apt install printer-driver-gutenprint`, Fedora `sudo dnf install gutenprint-cups`;
+add `/etc/ipp-usb/quirks/selphy.conf` so ipp-usb leaves the printer alone). PrintCraft reads the queue's PPD from CUPS:
+when a paper's page (the canvas, 105.7 x 158.5 mm for Postcard) is larger than the paper (100 x 148 mm), the layout is done
+on the card centred in the canvas, a borderless photo extends `BLEED_MM` (1.5 mm) past the card edge, and the page is sent
+as PWG raster at canvas pixels (1248 x 1872) with `media`, `StpBorderless=True` and `print-scaling=none`. `cargo test` proves
+with `cupsfilter` (no printing) that such a page reaches the driver's spool pixel for pixel. `printcraft --ruler-chart OUT.png
+--canvas` writes the matching ruler chart (rulers from the card edge, inward 1..10 mm and outward -1..-5 mm).
+
 ## Build
 
 `cargo build --release` (needs a C compiler for the bundled LittleCMS). `cargo test` includes an end-to-end test

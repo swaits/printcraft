@@ -3,6 +3,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod app;
+pub mod canvas;
 pub mod color;
 pub mod cups;
 pub mod discover;

@@ -9,8 +9,7 @@ pub fn make_document(page: &[u8], w: usize, h: usize, landscape: bool, dpi: u32,
     let (buf, w, h) = if landscape { (rotate_cw(page, w, h), h, w) } else { (page.to_vec(), w, h) };
     match format {
         "image/pwg-raster" => {
-            let pts = |v: i32| (v as f64 / 2540.0 * 72.0).round() as u32;
-            Ok(raster::pwg_raster(&buf, w, h, dpi, (pts(media.w), pts(media.h)), &media.name, media.media_type.as_deref().unwrap_or("photographic")))
+            Ok(raster::pwg_raster(&buf, w, h, dpi, media.page_pts(), &media.name, media.media_type.as_deref().unwrap_or("photographic")))
         }
         "image/urf" => Ok(raster::urf(&buf, w, h, dpi)),
         "image/jpeg" => raster::jpeg(&buf, w, h, dpi),

@@ -2,15 +2,42 @@
 
 use printcraft::{app, bench};
 
-/// `--ruler-chart OUT.png [NAME]` and `--print-chart URI --format pwg|jpeg`: command-line test charts; true when handled.
+/// The paper of a canvas queue for `--canvas [QUEUE|FILE.ppd]`: the 100 x 148 mm one (else the first). Without a value,
+/// the first CUPS queue whose PPD has a canvas larger than its paper.
+fn canvas_paper(arg: Option<String>) -> Result<printcraft::canvas::CanvasPaper, String> {
+    use printcraft::canvas;
+    let ppd = match arg {
+        Some(a) if a.ends_with(".ppd") || a.contains('/') => String::from_utf8_lossy(&std::fs::read(&a).map_err(|e| format!("{a}: {e}"))?).into_owned(),
+        Some(q) => canvas::fetch_ppd(&q).ok_or(format!("no PPD for queue {q}"))?,
+        None => printcraft::cups::list_cups_queues()?.iter().find_map(|p| canvas::fetch_ppd(&p.name).filter(|t| !canvas::canvas_papers(t).is_empty())).ok_or("no CUPS queue prints on a canvas larger than its paper")?,
+    };
+    let papers = canvas::canvas_papers(&ppd);
+    papers.iter().find(|p| p.card_mm == (100.0, 148.0)).or(papers.first()).cloned().ok_or_else(|| "that queue's PPD has no paper with a canvas larger than the paper".into())
+}
+
+/// `--ruler-chart OUT.png [NAME] [--canvas [QUEUE|FILE.ppd]]` and `--print-chart QUEUE --format pwg|jpeg`: command-line test charts; true when handled.
 fn chart_commands() -> bool {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let after = |f: &str| a.iter().position(|x| x == f).and_then(|i| a.get(i + 1)).cloned();
     if let Some(out) = after("--ruler-chart") {
         let name = a.get(2).filter(|n| !n.starts_with("--")).cloned().unwrap_or_else(|| "chart".into());
-        let (rgb, w, h) = printcraft::chart::page(300, &name);
+        let canvas = a.iter().position(|x| x == "--canvas").map(|i| a.get(i + 1).filter(|v| !v.starts_with("--")).cloned());
+        let (rgb, w, h, what) = match canvas.map(canvas_paper) {
+            Some(Ok(p)) => {
+                let (rgb, w, h) = printcraft::chart::canvas_page(300, &name, &p);
+                (rgb, w, h, format!("canvas, card {} x {} mm centred", p.card_mm.0, p.card_mm.1))
+            }
+            Some(Err(e)) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            None => {
+                let (rgb, w, h) = printcraft::chart::page(300, &name);
+                (rgb, w, h, "100 x 148 mm".into())
+            }
+        };
         match printcraft::chart::write_png(std::path::Path::new(&out), &rgb, w, h, 300) {
-            Ok(()) => println!("wrote {out}: {w}x{h} px, 100 x 148 mm at 300 dpi"),
+            Ok(()) => println!("wrote {out}: {w}x{h} px, {what} at 300 dpi"),
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1);

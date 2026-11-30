@@ -79,7 +79,7 @@ pub fn merge(queues: Vec<Printer>, found: Vec<Printer>) -> Vec<Printer> {
     all
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UsbIpp {
     pub product: String,
 }
@@ -137,6 +137,41 @@ pub fn install_banner(usb: &[UsbIpp], printers: &[Printer], installed: bool) -> 
     if installed || usb.is_empty() { None } else { usb_hint(usb, printers) }
 }
 
+/// A Canon SELPHY (it prints through Gutenprint, not driverless IPP).
+pub fn is_selphy(u: &UsbIpp) -> bool {
+    u.product.to_lowercase().contains("selphy")
+}
+
+/// True when a Gutenprint CUPS filter is installed.
+pub fn gutenprint_installed() -> bool {
+    ["/usr/lib/cups/filter", "/usr/libexec/cups/filter", "/usr/lib64/cups/filter"].iter().any(|d| {
+        std::fs::read_dir(d).is_ok_and(|r| r.flatten().any(|e| e.file_name().to_string_lossy().starts_with("rastertogutenprint")))
+    })
+}
+
+/// A CUPS queue made with Gutenprint.
+fn is_gutenprint_queue(p: &Printer) -> bool {
+    p.cups_queue && p.make_model.to_lowercase().contains("gutenprint")
+}
+
+/// Banner for a USB Canon SELPHY that has no Gutenprint queue while Gutenprint is not installed.
+pub fn gutenprint_banner(usb: &[UsbIpp], printers: &[Printer], installed: bool) -> Option<String> {
+    let names = usb.iter().filter(|u| is_selphy(u)).map(|u| u.product.as_str()).collect::<Vec<_>>();
+    if names.is_empty() || installed || printers.iter().any(is_gutenprint_queue) {
+        return None;
+    }
+    Some(format!(
+        "{} is plugged in by USB. Canon SELPHY printers need Gutenprint to print correctly. Install it: Arch `sudo pacman -S gutenprint` \u{b7} Debian/Ubuntu `sudo apt install printer-driver-gutenprint` \u{b7} Fedora `sudo dnf install gutenprint-cups`. Then add the printer in CUPS (localhost:631).",
+        names.join(", ")
+    ))
+}
+
+/// The one banner for the sidebar: SELPHY printers are about Gutenprint, every other USB IPP printer about ipp-usb.
+pub fn banner(usb: &[UsbIpp], printers: &[Printer], ipp_usb_installed: bool, gutenprint_installed: bool) -> Option<String> {
+    let others: Vec<UsbIpp> = usb.iter().filter(|u| !is_selphy(u)).cloned().collect();
+    [gutenprint_banner(usb, printers, gutenprint_installed), install_banner(&others, printers, ipp_usb_installed)].into_iter().flatten().reduce(|a, b| format!("{a}\n{b}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +213,24 @@ mod tests {
         assert!(install_banner(&usb, &[], false).is_some(), "attached + missing");
         assert!(install_banner(&usb, &[], true).is_none(), "attached + installed");
         assert!(install_banner(&[], &[], false).is_none(), "none attached");
+    }
+
+    #[test]
+    fn selphy_needs_gutenprint_only_when_attached_and_nothing_serves_it() {
+        let selphy = vec![UsbIpp { product: "SELPHY CP1500".into() }];
+        let gp_queue = Printer { name: "Canon_SELPHY_CP1500".into(), make_model: "Canon SELPHY CP1500 - CUPS+Gutenprint v5.3.5".into(), cups_queue: true, ..Default::default() };
+        let other_queue = Printer { name: "Brother".into(), make_model: "Brother HL-L2350DW".into(), cups_queue: true, ..Default::default() };
+        let b = gutenprint_banner(&selphy, std::slice::from_ref(&other_queue), false).unwrap();
+        assert!(b.contains("sudo pacman -S gutenprint") && b.contains("sudo apt install printer-driver-gutenprint") && b.contains("sudo dnf install gutenprint-cups"), "{b}");
+        assert!(gutenprint_banner(&selphy, &[], true).is_none(), "Gutenprint installed");
+        assert!(gutenprint_banner(&selphy, &[gp_queue], false).is_none(), "a Gutenprint queue exists");
+        assert!(gutenprint_banner(&[], &[], false).is_none(), "none attached");
+        assert!(gutenprint_banner(&[UsbIpp { product: "Some Brother".into() }], &[], false).is_none(), "not a SELPHY");
+        // a SELPHY never gets the ipp-usb advice; another USB printer still does
+        let both = vec![selphy[0].clone(), UsbIpp { product: "Brother HL".into() }];
+        let all = banner(&both, &[], false, false).unwrap();
+        assert!(all.contains("gutenprint") && all.contains("sudo pacman -S ipp-usb") && !all.contains("SELPHY CP1500 is plugged in by USB. To print over USB"), "{all}");
+        assert!(banner(&selphy, &[], false, true).is_none(), "SELPHY with Gutenprint installed: no ipp-usb advice either");
     }
 
     #[test]

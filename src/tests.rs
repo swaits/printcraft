@@ -643,7 +643,7 @@ fn fake_printer() -> (u16, ReqLog) {
 }
 
 fn selphy_caps() -> (cups::Caps, cups::Media) {
-    let media = cups::Media { name: "jpn_hagaki_100x148mm".into(), label: "4x6".into(), w: 10000, h: 14800, borderless: true, margins: [370, 250, 250, 370], source: Some("photo".into()), media_type: Some("photographic".into()) };
+    let media = cups::Media { name: "jpn_hagaki_100x148mm".into(), label: "4x6".into(), w: 10000, h: 14800, borderless: true, margins: [370, 250, 250, 370], source: Some("photo".into()), media_type: Some("photographic".into()), canvas_pt: None, borderless_option: false };
     let caps = cups::Caps {
         media: vec![media.clone()],
         dpi_supported: vec![300],

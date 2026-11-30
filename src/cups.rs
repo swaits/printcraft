@@ -36,6 +36,20 @@ pub struct Media {
     /// media-source and media-type the printer lists for this size (sent back inside media-col).
     pub source: Option<String>,
     pub media_type: Option<String>,
+    /// Driver queue only: the PPD page size in points, larger than the paper (see `canvas`). `w`, `h` are then the card.
+    pub canvas_pt: Option<(f64, f64)>,
+    /// Driver queue only: the PPD offers the StpBorderless switch.
+    pub borderless_option: bool,
+}
+
+impl Media {
+    /// Size in points of the page the document is made for: the canvas of a driver queue, else the paper.
+    pub fn page_pts(&self) -> (u32, u32) {
+        match self.canvas_pt {
+            Some((w, h)) => (w.round() as u32, h.round() as u32),
+            None => ((self.w as f64 / 2540.0 * 72.0).round() as u32, (self.h as f64 / 2540.0 * 72.0).round() as u32),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -113,7 +127,7 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
                     m.margins = mg;
                 }
             }
-            None => by_size.push(Media { label: crate::paper::label(&name, w, h), name, w, h, borderless, margins: margins.unwrap_or(default_margin), source: st.0, media_type: st.1 }),
+            None => by_size.push(Media { label: crate::paper::label(&name, w, h), name, w, h, borderless, margins: margins.unwrap_or(default_margin), source: st.0, media_type: st.1, canvas_pt: None, borderless_option: false }),
         }
     };
     if let Some(db) = get(a, "media-col-database") {
@@ -248,6 +262,9 @@ pub fn probe_with(printer_uri: &str, timeout: Duration) -> Option<Printer> {
 }
 
 pub fn get_caps(printer_uri: &str) -> Result<Caps, String> {
+    if let Some(c) = crate::canvas::caps_for_uri(printer_uri) {
+        return Ok(c); // a driver queue with a canvas larger than the paper: its PPD says what it prints on
+    }
     Ok(parse_caps(fetch_attributes(printer_uri)?.attributes()))
 }
 
@@ -290,6 +307,9 @@ fn attr(n: &str, v: IppValue) -> Result<IppAttribute, String> {
 pub fn job_attributes(j: &Job) -> Result<Vec<IppAttribute>, String> {
     let kw = |s: &str| IppValue::new_keyword(s).map_err(|e| e.to_string());
     let mut v = vec![attr("copies", IppValue::new_integer(j.copies.max(1)))?];
+    if j.media.canvas_pt.is_some() {
+        return canvas_job_attributes(j, v);
+    }
     let m = if j.borderless { [0; 4] } else { j.media.margins };
     if j.caps.media_col {
         let mut size = BTreeMap::new();
@@ -324,6 +344,18 @@ pub fn job_attributes(j: &Job) -> Result<Vec<IppAttribute>, String> {
     if j.caps.dpi_supported.contains(&(j.dpi as i32)) {
         v.push(attr("printer-resolution", IppValue::new_resolution(j.dpi as i32, j.dpi as i32, 3))?);
     }
+    Ok(v)
+}
+
+/// A driver queue (Gutenprint): the PPD size name as `media`, the borderless switch as a PPD option, and nothing the
+/// driver would scale, rotate or recolour.
+fn canvas_job_attributes(j: &Job, mut v: Vec<IppAttribute>) -> Result<Vec<IppAttribute>, String> {
+    let kw = |s: &str| IppValue::new_keyword(s).map_err(|e| e.to_string());
+    v.push(attr("media", IppValue::new_name_without_language(j.media.name.as_str()).map_err(|e| e.to_string())?)?); // a PPD size name
+    if j.media.borderless_option {
+        v.push(attr("StpBorderless", IppValue::new_name_without_language("True").map_err(|e| e.to_string())?)?);
+    }
+    v.push(attr("print-scaling", kw("none")?)?);
     Ok(v)
 }
 

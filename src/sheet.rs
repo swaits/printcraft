@@ -96,6 +96,9 @@ pub struct Input {
     pub count: Option<usize>,
     /// Cut marks; `None` is automatic (on when more than one print).
     pub marks: Option<bool>,
+    /// Driver queue on a canvas larger than the card: `sheet` is the canvas, `margins` put the card in it, and a
+    /// single print that reaches a card edge is printed this many mm past it (the part torn off). 0 for other printers.
+    pub bleed: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -104,14 +107,48 @@ pub struct Sheet {
     pub sheet: (f64, f64),
     pub printable: Rect,
     pub cells: Vec<Rect>,
+    /// What is rendered for each print: `cells` extended past the card edge by the bleed (equal to `cells` without bleed).
+    pub ext: Vec<Rect>,
     pub max_n: usize,
     /// Cut marks that fit, as axis-aligned lines (x0, y0, x1, y1); empty when off.
     pub marks: Vec<[f64; 4]>,
     pub marks_on: bool,
     /// Whether any cut mark fits at all.
     pub marks_fit: bool,
-    /// Strips just inside borderless edges that are printed past the paper and trimmed off.
+    /// Strips that are printed past the paper and trimmed off: just inside the borderless edges of a driverless
+    /// printer's page, or the bleed beyond the card of a canvas queue.
     pub trim: Vec<Rect>,
+}
+
+/// A print that reaches the card edge, extended past it by `bleed` mm (never off the sheet). A print that keeps its shape
+/// (`uniform`) grows evenly instead, so the photo is not cropped.
+fn bleed_rect(c: Rect, pr: &Rect, sheet: (f64, f64), bleed: f64, uniform: bool) -> Rect {
+    let t = 0.01;
+    let (l, r, u, d) = ((c.x - pr.x).abs() < t, (pr.x + pr.w - c.x - c.w).abs() < t, (c.y - pr.y).abs() < t, (pr.y + pr.h - c.y - c.h).abs() < t);
+    let e = if uniform {
+        let k = [(l && r).then(|| (c.w + 2.0 * bleed) / c.w), (u && d).then(|| (c.h + 2.0 * bleed) / c.h)].into_iter().flatten().fold(1.0, f64::max);
+        Rect { x: c.x + c.w / 2.0 - c.w * k / 2.0, y: c.y + c.h / 2.0 - c.h * k / 2.0, w: c.w * k, h: c.h * k }
+    } else {
+        let (x0, y0) = (c.x - if l { bleed } else { 0.0 }, c.y - if u { bleed } else { 0.0 });
+        Rect { x: x0, y: y0, w: c.x + c.w + if r { bleed } else { 0.0 } - x0, h: c.y + c.h + if d { bleed } else { 0.0 } - y0 }
+    };
+    let (x0, y0, x1, y1) = (e.x.max(0.0), e.y.max(0.0), (e.x + e.w).min(sheet.0), (e.y + e.h).min(sheet.1));
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// The strips between a print and its bleed-extended rectangle.
+fn bleed_strips(c: Rect, e: Rect) -> Vec<Rect> {
+    let mut v = Vec::new();
+    let mut add = |r: Rect| {
+        if r.w > 1e-9 && r.h > 1e-9 {
+            v.push(r);
+        }
+    };
+    add(Rect { x: e.x, y: e.y, w: e.w, h: c.y - e.y });
+    add(Rect { x: e.x, y: c.y + c.h, w: e.w, h: e.y + e.h - c.y - c.h });
+    add(Rect { x: e.x, y: c.y, w: c.x - e.x, h: c.h });
+    add(Rect { x: c.x + c.w, y: c.y, w: e.x + e.w - c.x - c.w, h: c.h });
+    v
 }
 
 /// The dimmed strips: one on each edge that has no unprintable margin (a borderless edge).
@@ -170,7 +207,7 @@ fn is_redundant(area: &Rect, cw: f64, ch: f64, n: usize) -> bool {
 pub type Paper = ((f64, f64), [f64; 4]);
 
 fn std_fit(p: &Paper, idx: usize, img: (usize, usize)) -> Option<usize> {
-    let i = Input { sheet: p.0, margins: p.1, border: Border::None, size: Size::Full, img, count: None, marks: None };
+    let i = Input { sheet: p.0, margins: p.1, border: Border::None, size: Size::Full, img, count: None, marks: None, bleed: 0.0 };
     let area = printable(&i);
     let (c, r, cw, ch) = best_grid(&area, STD[idx].1 * 25.4, STD[idx].2 * 25.4, img.0 > img.1)?;
     (!is_redundant(&area, cw, ch, c * r)).then_some(c * r)
@@ -267,10 +304,12 @@ pub fn plan(i: &Input) -> Sheet {
         }
         _ => (vec![area], 1),
     };
+    let ext: Vec<Rect> = if i.bleed > 0.0 && cells.len() == 1 { vec![bleed_rect(cells[0], &pr, i.sheet, i.bleed, size == Size::Original)] } else { cells.clone() };
+    let trim = if i.bleed > 0.0 { bleed_strips(cells[0], ext[0]) } else { trim_bands(i.sheet, i.margins) };
     let all = marks_for(&cells, &pr, i.sheet);
     let marks_fit = !all.is_empty();
     let marks_on = i.marks.unwrap_or(cells.len() > 1) && marks_fit;
-    Sheet { size, sheet: i.sheet, printable: pr, trim: trim_bands(i.sheet, i.margins), cells, max_n, marks: if marks_on { all } else { vec![] }, marks_on, marks_fit }
+    Sheet { size, sheet: i.sheet, printable: pr, trim, ext, cells, max_n, marks: if marks_on { all } else { vec![] }, marks_on, marks_fit }
 }
 
 /// Short corner lines in the gaps outside each print's corners; none touches a photo or enters the outer 2 mm.
@@ -312,19 +351,27 @@ fn marks_for(cells: &[Rect], pr: &Rect, sheet: (f64, f64)) -> Vec<[f64; 4]> {
 /// Everything in page pixels at `dpi`, ready to render or to draw.
 pub struct PxSheet {
     pub layout: Layout,
-    /// Identical-size cells; `layout.dest` is the first.
+    /// Identical-size rectangles that are rendered (a canvas queue's prints include the bleed); `layout.dest` is the first.
     pub cells: Vec<(usize, usize, usize, usize)>,
+    /// The prints themselves (the card edge, the crop frame): equal to `cells` unless there is a bleed.
+    pub frames: Vec<(usize, usize, usize, usize)>,
     /// Cut marks as filled rectangles (x, y, w, h).
     pub marks: Vec<(usize, usize, usize, usize)>,
     pub trim: Vec<(usize, usize, usize, usize)>,
+    /// The trim strips are bleed beyond the card, not part of the printed page's inside.
+    pub bleed: bool,
 }
 
 pub fn to_px(s: &Sheet, dpi: f64, img: (usize, usize), crop: Crop) -> PxSheet {
     let (pw, ph) = (mm_to_px(s.sheet.0, dpi), mm_to_px(s.sheet.1, dpi));
     let p = &s.printable;
     let printable = (mm_to_px(p.x, dpi), mm_to_px(p.y, dpi), mm_to_px(p.w, dpi).max(1), mm_to_px(p.h, dpi).max(1));
-    let (cw, ch) = (mm_to_px(s.cells[0].w, dpi).clamp(1, pw), mm_to_px(s.cells[0].h, dpi).clamp(1, ph));
-    let cells: Vec<_> = s.cells.iter().map(|c| (mm_to_px(c.x, dpi).min(pw - cw), mm_to_px(c.y, dpi).min(ph - ch), cw, ch)).collect();
+    let rects = |list: &[Rect]| -> Vec<(usize, usize, usize, usize)> {
+        let (cw, ch) = (mm_to_px(list[0].w, dpi).clamp(1, pw), mm_to_px(list[0].h, dpi).clamp(1, ph));
+        list.iter().map(|c| (mm_to_px(c.x, dpi).min(pw - cw), mm_to_px(c.y, dpi).min(ph - ch), cw, ch)).collect()
+    };
+    let (cells, frames) = (rects(&s.ext), rects(&s.cells));
+    let (cw, ch) = (cells[0].2, cells[0].3);
     let (iw, ih) = (img.0 as f64, img.1 as f64);
     let src = if s.size == Size::Original { Rect { x: 0.0, y: 0.0, w: iw, h: ih } } else { crop_rect(iw, ih, cw as f64 / ch as f64, crop) };
     let t = ((MARK_W / 25.4 * dpi).round() as usize).max(1);
@@ -337,7 +384,7 @@ pub fn to_px(s: &Sheet, dpi: f64, img: (usize, usize), crop: Crop) -> PxSheet {
         })
         .collect();
     let trim = s.trim.iter().map(|r| (mm_to_px(r.x, dpi), mm_to_px(r.y, dpi), mm_to_px(r.w, dpi).max(1), mm_to_px(r.h, dpi).max(1))).collect();
-    PxSheet { trim, layout: Layout { page_px: (pw, ph), dest: cells[0], src, printable }, cells, marks }
+    PxSheet { trim, bleed: s.ext != s.cells, layout: Layout { page_px: (pw, ph), dest: cells[0], src, printable }, cells, frames, marks }
 }
 
 /// Print path: copy the rendered first print into every other cell, then draw the cut marks in black.
@@ -363,7 +410,7 @@ mod tests {
     use super::*;
 
     fn input(sheet: (f64, f64), size: Size, img: (usize, usize)) -> Input {
-        Input { sheet, margins: [0.0; 4], border: Border::None, size, img, count: None, marks: None }
+        Input { sheet, margins: [0.0; 4], border: Border::None, size, img, count: None, marks: None, bleed: 0.0 }
     }
     fn n_of(s: Size, sheet: (f64, f64), img: (usize, usize)) -> Option<usize> {
         // as the app does: the paper turned both ways, the photo's way first

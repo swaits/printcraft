@@ -7,7 +7,7 @@ use crate::imgio::{self, Image};
 use crate::layout::{self, Crop, Margins};
 use crate::settings::{self, Store};
 use crate::sheet::{self, Border, Size};
-use crate::{discover, job, profiles, quiet, theme};
+use crate::{canvas, discover, job, profiles, quiet, theme};
 use eframe::egui::{self, Align2, Color32, RichText, Sense, Stroke, StrokeKind};
 use lcms2::Intent;
 use std::path::{Path, PathBuf};
@@ -381,7 +381,7 @@ impl App {
                     self.printers = list;
                     self.searching = false;
                     let usb = discover::usb_ipp_devices(&discover::default_sysfs());
-                    self.usb_hint = discover::install_banner(&usb, &self.printers, discover::ipp_usb_installed());
+                    self.usb_hint = discover::banner(&usb, &self.printers, discover::ipp_usb_installed(), discover::gutenprint_installed());
                     match keep.and_then(|u| self.printers.iter().position(|p| p.uri == u)) {
                         Some(i) => self.sel = Some(i),
                         None if !self.printers.is_empty() && self.sel.is_none() => {
@@ -511,6 +511,9 @@ impl App {
         let m = self.media()?;
         let mm = |v: i32| v as f64 / 100.0;
         let one = |land: bool| -> sheet::Paper {
+            if m.canvas_pt.is_some() {
+                return canvas::paper(m, land);
+            }
             let sheet = if land { (mm(m.h), mm(m.w)) } else { (mm(m.w), mm(m.h)) };
             let mg = if m.borderless { Margins::default() } else { layout::page_margins(Margins { l: mm(m.margins[0]), r: mm(m.margins[1]), t: mm(m.margins[2]), b: mm(m.margins[3]) }, land) };
             (sheet, [mg.l, mg.r, mg.t, mg.b])
@@ -525,7 +528,7 @@ impl App {
         let papers = self.papers()?;
         let img = self.dims().unwrap_or((2, 3));
         let p = papers[sheet::pick_paper(&papers, self.size, img)];
-        Some(sheet::Input { sheet: p.0, margins: p.1, border: self.border, size: self.size, img, count: self.per_sheet, marks: self.marks })
+        Some(sheet::Input { sheet: p.0, margins: p.1, border: self.border, size: self.size, img, count: self.per_sheet, marks: self.marks, bleed: if self.media()?.canvas_pt.is_some() { canvas::BLEED_MM } else { 0.0 } })
     }
 
     fn plan_sheet(&self) -> Option<sheet::Sheet> {
@@ -855,12 +858,13 @@ impl App {
                 p.rect_filled(r, 0.0, grey);
             }
         }
-        let frames: Vec<egui::Rect> = px.cells.iter().map(|&(x, y, w, h)| to_screen(x, y, w, h)).collect();
+        let frames: Vec<egui::Rect> = px.frames.iter().map(|&(x, y, w, h)| to_screen(x, y, w, h)).collect();
+        let photo: Vec<egui::Rect> = px.cells.iter().map(|&(x, y, w, h)| to_screen(x, y, w, h)).collect();
         if let (Some(t), Some((iw, ih))) = (&self.tex, self.dims()) {
             // The photo is the cached display picture; crop, zoom and rotation are only texture coordinates.
             let sr = lay.src;
             let (u0, v0, u1, v1) = ((sr.x / iw as f64) as f32, (sr.y / ih as f64) as f32, ((sr.x + sr.w) / iw as f64) as f32, ((sr.y + sr.h) / ih as f64) as f32);
-            for frame in &frames {
+            for frame in &photo {
                 let mut mesh = egui::Mesh::with_texture(t.id());
                 for (pos, (u, v)) in [(frame.left_top(), (u0, v0)), (frame.right_top(), (u1, v0)), (frame.right_bottom(), (u1, v1)), (frame.left_bottom(), (u0, v1))] {
                     let (u, v) = (0..self.rot).fold((u, v), |(u, v), _| (v, 1.0 - u));
@@ -877,7 +881,7 @@ impl App {
             in_band |= resp.hover_pos().is_some_and(|h| r.contains(h));
         }
         if in_band {
-            resp.clone().on_hover_text("A thin strip at the edge is printed past the paper and trimmed off.");
+            resp.clone().on_hover_text(if px.bleed { "A thin strip beyond the paper edge is printed so the photo reaches the edge; it comes off with the tab." } else { "A thin strip at the edge is printed past the paper and trimmed off." });
         }
         for &(x, y, w, h) in &px.marks {
             let r = to_screen(x, y, w, h);
@@ -911,7 +915,7 @@ impl App {
             }
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if resp.hovered() && scroll != 0.0 {
-                let f = frames[cell];
+                let f = photo[cell];
                 let (u, v) = resp.hover_pos().map(|h| (((h.x - f.left()) / f.width()).clamp(0.0, 1.0) as f64, ((h.y - f.top()) / f.height()).clamp(0.0, 1.0) as f64)).unwrap_or((0.5, 0.5));
                 let old = lay.src;
                 let old_zoom = self.crop.zoom;
