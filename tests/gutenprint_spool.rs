@@ -35,7 +35,10 @@ fn have_filter() -> bool {
 
 /// Spool bytes `cupsfilter` makes for this document.
 fn spool(doc: &[u8], ext: &str, opts: &[&str]) -> Vec<u8> {
-    let dir = std::env::temp_dir().join(format!("pc-gp-{}", std::process::id()));
+    // one folder per call: tests run in parallel threads of one process
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("pc-gp-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join(format!("page.{ext}"));
     std::fs::write(&f, doc).unwrap();
