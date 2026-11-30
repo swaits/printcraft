@@ -58,6 +58,37 @@ impl Canvas {
         let sc = font.as_scaled(PxScale::from(size));
         s.chars().map(|c| sc.h_advance(font.glyph_id(c))).sum()
     }
+    /// Solid box with corners (xa, ya) and (xb, yb); `ink` 1.0 is black, less is grey.
+    fn bar(&mut self, xa: f64, ya: f64, xb: f64, yb: f64, ink: f32) {
+        for y in ya.round() as isize..yb.round() as isize {
+            for x in xa.round() as isize..xb.round() as isize {
+                self.dark(x, y, ink);
+            }
+        }
+    }
+    /// Bold text turned a quarter circle counter-clockwise (it reads upward); `(cx, cy)` is its centre.
+    fn text_up(&mut self, s: &str, cx: f64, cy: f64, size: f32) {
+        let Ok(font) = FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR) else { return };
+        let sc = font.as_scaled(PxScale::from(size));
+        let width: f32 = s.chars().map(|c| sc.h_advance(font.glyph_id(c))).sum();
+        let (mut x, base) = (0.0f32, size * 0.365);
+        let bold = (size / 22.0).max(0.6).ceil() as isize;
+        for ch in s.chars() {
+            let g = font.glyph_id(ch).with_scale_and_position(PxScale::from(size), point(x, base));
+            if let Some(o) = font.outline_glyph(g) {
+                let b = o.px_bounds();
+                o.draw(|gx, gy, cov| {
+                    let (lx, ly) = (b.min.x as isize + gx as isize, b.min.y as isize + gy as isize);
+                    for k in [0, bold] {
+                        // local x runs up the page, local y (down the letter) runs to the right
+                        let (px, py) = (cx as isize + ly, cy as isize - (lx + k) + (width / 2.0) as isize);
+                        self.dark(px, py, cov);
+                    }
+                });
+            }
+            x += sc.h_advance(font.glyph_id(ch));
+        }
+    }
     /// Bold text; `(cx, cy)` is the centre, or with `left` the left end of the middle of the line.
     fn text(&mut self, s: &str, cx: f64, cy: f64, size: f32, left: bool) {
         let Ok(font) = FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR) else { return };
@@ -117,11 +148,11 @@ pub fn chart(w: usize, h: usize, dpi: f64, name: &str) -> Vec<u8> {
 }
 
 /// Calibration sheet for a canvas queue: `w` x `h` px canvas, the assumed card at `card_mm` (w, h) offset `off_mm`
-/// from the canvas edges. One ruler per edge at its middle, each with a big letter: A top, B right, C bottom, D left, as
-/// the card comes out of the printer. Reading: the number at the torn edge, measured from the assumed card edge; positive
-/// is inward (the edge cut into the card), negative is paper beyond it. A and C read -4..+4 mm, B and D -3..+3 mm, every
-/// half millimetre. Every line has its own thin leader to a label in a column or row of its own, so a 2.5 mm number
-/// needs no more room than a half-millimetre tick: whole millimetres are labelled on one side, half millimetres on the other.
+/// from the canvas edges. One ruler of stepped bars per edge, at its middle, each with a big letter: A top, B right,
+/// C bottom, D left, as the card comes out of the printer. A bar is one half millimetre step: its outer end lies exactly
+/// that far from the assumed card edge (negative: beyond it, positive: inside it) and every bar runs inward to the same
+/// line, with its number under it. After tearing, the last bar that still touches the edge is the reading. A and C have
+/// bars -4..+4 mm, B and D -3..+3 mm.
 pub fn canvas_chart(w: usize, h: usize, dpi: f64, printer: &str, paper: &str, card_mm: (f64, f64), off_mm: (f64, f64)) -> Vec<u8> {
     let mut c = Canvas { w, h, rgb: vec![255; w * h * 3] };
     let s = dpi / 300.0;
@@ -131,78 +162,87 @@ pub fn canvas_chart(w: usize, h: usize, dpi: f64, printer: &str, paper: &str, ca
     let (x1, y1) = (x0 + cw - 1.0, y0 + ch - 1.0);
     let (xc, yc) = (x0 + cw / 2.0, y0 + ch / 2.0);
     let (fs, big) = (LABEL_PX * s as f32, BIG_PX * s as f32);
-    let (stub, diag) = (60.0 * s, 50.0 * s);
-    // the card edge, thin, so a reading of 0 has a line to compare with
-    for (ax, ay, bx, by) in [(x0, y0, x1, y0), (x0, y1, x1, y1), (x0, y0, x0, y1), (x1, y0, x1, y1)] {
-        c.seg(ax, ay, bx, by, 1.0);
-    }
+    let (bw, pitch, inner, gap) = (BAR_W * s, BAR_PITCH * s, 14.0 * mm, 10.0 * s);
     let name = |n: i32| -> String {
         let (sign, v) = (if n > 0 { "+" } else if n < 0 { "-" } else { "" }, n.abs());
         format!("{sign}{}{}", v / 2, if v % 2 == 1 { ".5" } else { "" })
     };
-    // top and bottom: ticks run along x from a vertical spine at the middle; labels in two columns, whole mm to the right
-    for (top, lim) in [(true, 8), (false, 8)] {
-        let dir = if top { 1.0 } else { -1.0 };
-        let edge = if top { y0 } else { y1 };
-        let row0 = edge + dir * 30.0 * s;
-        c.seg(xc, edge - dir * 4.0 * mm, xc, edge + dir * 4.0 * mm, 2.0 * s);
+    let shade = |n: i32| if n == 0 { 0.65 } else { 1.0 };
+    for edge in [Edge::Top, Edge::Bottom, Edge::Right, Edge::Left] {
+        let lim: i32 = if matches!(edge, Edge::Top | Edge::Bottom) { 8 } else { 6 };
         for n in -lim..=lim {
-            let ty = (edge + dir * (n as f64 / 2.0 * mm)).round();
-            let whole = n % 2 == 0;
-            let side = if whole { 1.0 } else { -1.0 };
-            let ry = row0 + dir * (n + 8) as f64 * 23.0 * s;
-            let (sx, ex) = (xc + side * stub, xc + side * (stub + diag));
-            c.seg(xc, ty, sx, ty, if whole { 3.0 * s } else { 1.6 * s });
-            c.seg(sx, ty, ex, ry, 1.6 * s);
+            let d = (n as f64 / 2.0 * mm).round(); // inward distance of the bar's outer end
+            let along = (n + lim) as f64 * pitch - lim as f64 * pitch; // offset from the middle of the edge
             let t = name(n);
             let tw = c.text_w(&t, fs) as f64;
-            let lx = if whole { ex + 8.0 * s } else { ex - 8.0 * s - tw };
-            c.text(&t, lx, ry, fs, true);
+            match edge {
+                Edge::Top | Edge::Bottom => {
+                    let cx = xc + along;
+                    let (outer, far, lab) = if matches!(edge, Edge::Top) { (y0 + d, y0 + inner, y0 + inner + gap + tw / 2.0) } else { (y1 - d, y1 - inner, y1 - inner - gap - tw / 2.0) };
+                    // the outer end is the pixel at the offset itself, so a bar on the far side of the card includes it
+                    let (ya, yb) = if matches!(edge, Edge::Top) { (outer, far) } else { (far, outer + 1.0) };
+                    c.bar(cx - bw / 2.0, ya, cx + bw / 2.0, yb, shade(n));
+                    c.text_up(&t, cx, lab.round(), fs);
+                }
+                Edge::Left | Edge::Right => {
+                    let cy = yc + along;
+                    let (outer, far, lab) = if matches!(edge, Edge::Left) { (x0 + d, x0 + inner, x0 + inner + gap + tw / 2.0) } else { (x1 - d, x1 - inner, x1 - inner - gap - tw / 2.0) };
+                    let (xa, xb) = if matches!(edge, Edge::Left) { (outer, far) } else { (far, outer + 1.0) };
+                    c.bar(xa, cy - bw / 2.0, xb, cy + bw / 2.0, shade(n));
+                    c.text(&t, lab.round(), cy, fs, false);
+                }
+            }
         }
-        let ly = edge + dir * 150.0 * s;
-        c.text(if top { "A" } else { "C" }, xc, ly, big, false);
     }
-    // left and right: ticks run along y from a horizontal spine at the middle; the right edge puts whole mm above, the left below
-    for right in [true, false] {
-        let dir = if right { -1.0 } else { 1.0 }; // inward along x
-        let edge = if right { x1 } else { x0 };
-        let up = if right { -1.0 } else { 1.0 }; // side of the whole-mm labels
-        c.seg(edge - 3.0 * mm, yc, edge + 3.0 * mm, yc, 2.0 * s);
-        for n in -6..=6 {
-            let tx = (edge + dir * (n as f64 / 2.0 * mm)).round();
-            let whole = n % 2 == 0;
-            let side = if whole { up } else { -up };
-            // whole mm in a row nearer the spine than the half mm, so the two rows never read as one line
-            let row = if whole { 140.0 } else { 190.0 };
-            let (ry0, ry1) = (yc + side * 70.0 * s, yc + side * (row - 26.0) * s);
-            let lx = if whole { edge + dir * (215.0 * s + n as f64 / 2.0 * 62.0 * s) } else { edge + dir * (370.0 * s + n as f64 / 2.0 * 124.0 * s) };
-            c.seg(tx, yc, tx, ry0, if whole { 3.0 * s } else { 1.6 * s });
-            c.seg(tx, ry0, lx, ry1, 1.6 * s);
-            c.text(&name(n), lx, yc + side * row * s, fs, false);
-        }
-        c.text(if right { "B" } else { "D" }, edge + dir * 140.0 * s, yc, big, false);
-    }
+    // the big letters, inward of the labels
+    let labels = inner + gap + 4.0 * fs as f64 * 0.6;
+    c.text("A", xc, y0 + labels + 70.0 * s, big, false);
+    c.text("C", xc, y1 - labels - 70.0 * s, big, false);
+    let ly = yc - (6.0 * pitch + bw / 2.0) - 90.0 * s;
+    c.text("D", x0 + 100.0 * s, ly, big, false);
+    c.text("B", x1 - 100.0 * s, ly, big, false);
     // title and how to read it, in capitals so every letter is as tall as a digit
-    let up = |t: &str| t.to_uppercase();
-    let mut y = y0 + 462.0 * s;
-    let title = format!("{}, {}", printer, paper);
-    let fit = |t: &str, size: f32| size.min((cw as f32 - 60.0 * s as f32) / (t.chars().count() as f32 * 0.6));
-    for t in [up("PrintCraft calibration"), up(&title), up("Read the number at each torn"), up("edge: A, B, C, D")] {
-        let sz = fit(&t, fs).max(fs * 0.9);
-        c.text(&t, xc, y, sz, false);
-        y += 50.0 * s;
+    let col = 590.0 * s;
+    let line = 46.0 * s;
+    let mut y = y0 + labels + 70.0 * s + 120.0 * s;
+    let paras = [
+        format!("PrintCraft calibration \u{2014} {printer}, {paper}"),
+        "Read the number at each torn edge: A, B, C, D".to_string(),
+        "At each edge, find the last bar that still touches the edge. Type its number.".to_string(),
+        "This way up: tabs at top and bottom".to_string(),
+    ];
+    for p in &paras {
+        for l in wrap(&p.to_uppercase(), |t| c.text_w(t, fs) as f64, col) {
+            c.text(&l, xc, y, fs, false);
+            y += line;
+        }
+        y += 24.0 * s;
     }
-    let mut y = y0 + 1190.0 * s;
-    for t in ["+ : EDGE CUT INTO THE CARD", "- : PAPER BEYOND THE CARD", "THIS WAY UP: TABS TOP AND BOTTOM"] {
-        c.text(t, xc, y, fs, false);
-        y += 50.0 * s;
-    }
-    // "this way up" arrow on the left of the hint block
-    c.seg(x0 + 50.0 * s, y0 + 1290.0 * s, x0 + 50.0 * s, y0 + 1170.0 * s, 4.0 * s);
-    c.seg(x0 + 50.0 * s, y0 + 1160.0 * s, x0 + 25.0 * s, y0 + 1200.0 * s, 4.0 * s);
-    c.seg(x0 + 50.0 * s, y0 + 1160.0 * s, x0 + 75.0 * s, y0 + 1200.0 * s, 4.0 * s);
+    // "this way up" arrow
+    c.seg(xc, y + 60.0 * s, xc, y, 4.0 * s);
+    c.seg(xc, y - 8.0 * s, xc - 22.0 * s, y + 26.0 * s, 4.0 * s);
+    c.seg(xc, y - 8.0 * s, xc + 22.0 * s, y + 26.0 * s, 4.0 * s);
     c.rgb
 }
+
+/// Words wrapped into lines no wider than `max` (a single longer word stays whole).
+fn wrap(text: &str, width: impl Fn(&str) -> f64, max: f64) -> Vec<String> {
+    let mut lines: Vec<String> = vec![];
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(l) if width(&format!("{l} {word}")) <= max => {
+                l.push(' ');
+                l.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
+}
+
+/// Bar width and the distance from one bar to the next, px at 300 dpi: about 5 mm wide with 1 mm between.
+pub const BAR_W: f64 = 58.0;
+pub const BAR_PITCH: f64 = 69.0;
 
 /// Digits and capitals: 50 px type has 31 px high digits, over the 30 px (2.5 mm at 300 dpi) cap height.
 pub const LABEL_PX: f32 = 50.0;
@@ -405,51 +445,59 @@ mod tests {
         assert!(ink > 500, "format name drawn: {ink}");
     }
 
-    /// Height in px of the dark pixels in the box (x0..x1, y0..y1), and how many there are.
-    fn ink_h(rgb: &[u8], w: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> (usize, usize) {
-        let rows: Vec<usize> = (y0..y1).filter(|&y| (x0..x1).any(|x| px(rgb, w, x, y) < 128)).collect();
-        (rows.last().zip(rows.first()).map(|(l, f)| l - f + 1).unwrap_or(0), rows.len())
-    }
-
     #[test]
-    fn calibration_sheet_has_big_labels_and_a_tick_for_every_half_millimetre() {
+    fn calibration_sheet_bars_end_at_their_exact_offsets_and_are_big_enough() {
         let ppd = String::from_utf8_lossy(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/canon_selphy_cp1500_gutenprint.ppd")).unwrap()).into_owned();
         let paper = crate::canvas::canvas_papers(&ppd).remove(0);
         let (rgb, w, h) = canvas_page(300, "Canon_SELPHY_CP1500", "4 × 6 in", &paper);
         assert_eq!((w, h), (1248, 1872));
-        let (x0, y0, xc) = (33usize, 62usize, 623usize);
-        // every digit is at least 2.5 mm (30 px) tall: the "+1" label of ruler A (reading +1 is the 11th row of 23 px)
-        let (hh, _) = ink_h(&rgb, w, 745, 800, y0 + 30 + 10 * 23 - 24, y0 + 30 + 10 * 23 + 24);
-        assert!(hh >= 30, "label height {hh} px");
-        // and the "-4" at the far end of the same side
-        let (hh, _) = ink_h(&rgb, w, 745, 800, y0 + 30 - 24, y0 + 30 + 24);
-        assert!(hh >= 30, "-4 label height {hh} px");
-        // the big letters are at least 8 mm (95 px) tall
-        for (name, bx, by) in [("A", xc, y0 + 150), ("C", xc, y0 + 1747 - 150), ("D", x0 + 140, y0 + 874), ("B", x0 + 1180 - 140, y0 + 874)] {
-            let (hh, _) = ink_h(&rgb, w, bx - 50, bx + 50, by - 70, by + 70);
-            assert!(hh >= 95, "{name} is {hh} px tall");
-        }
-        // ticks: one per half millimetre on every ruler, at the right pixel from the card edge (A: from the top, C: from the bottom)
-        let y1 = y0 + 1748 - 1;
-        for n in -8..=8i32 {
-            let d = (n as f64 / 2.0 * 300.0 / 25.4).round() as i32;
-            let side = if n % 2 == 0 { 20 } else { -20 };
-            let tx = (xc as i32 + side) as usize;
-            assert!(px(&rgb, w, tx, (y0 as i32 + d) as usize) < 110, "A {n}");
-            assert!(px(&rgb, w, tx, (y1 as i32 - d) as usize) < 110, "C {n}");
-        }
-        let (x1, yc) = (x0 + 1181 - 1, y0 + 874);
-        for n in -6..=6i32 {
-            let d = (n as f64 / 2.0 * 300.0 / 25.4).round() as i32;
-            let (up, down) = (yc - 30, yc + 30);
-            if n.abs() == 6 {
-                continue; // that tick lies just off the canvas, which the sheet allows
+        let (x0, y0) = (33i32, 62i32);
+        let (x1, y1, xc, yc) = (x0 + 1180, y0 + 1747, 623i32, y0 + 874);
+        let ink = |x: i32, y: i32| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && px(&rgb, w, x as usize, y as usize) < 128;
+        let pitch = BAR_PITCH as i32;
+        // every bar's outer end is at its offset (n/2 mm = n * 5.9055 px) from the card edge, with white just outside it
+        for edge in 0..4 {
+            let lim = if edge < 2 { 8i32 } else { 6 };
+            for n in -lim..=lim {
+                let d = (n as f64 / 2.0 * 300.0 / 25.4).round() as i32;
+                let k = n * pitch;
+                // (point in the bar's middle at the outer end, step outward)
+                let (x, y, ox, oy) = match edge {
+                    0 => (xc + k, y0 + d, 0, -1),
+                    1 => (xc + k, y1 - d, 0, 1),
+                    2 => (x1 - d, yc + k, 1, 0),
+                    _ => (x0 + d, yc + k, -1, 0),
+                };
+                if x < 0 || y < 0 || x as usize >= w || y as usize >= h {
+                    continue; // off the canvas: clipped, as allowed
+                }
+                assert!(ink(x, y), "edge {edge} bar {n}: outer end");
+                assert!(!ink(x + ox, y + oy) || (x + ox < 0 || y + oy < 0), "edge {edge} bar {n}: white beyond the outer end");
+                // bars are at least 55 px wide: ink across the bar, 80 px in from the outer end
+                let (ix, iy) = (x - ox * 80, y - oy * 80);
+                let run = (-45..=45).filter(|t| if ox == 0 { ink(ix + t, iy) } else { ink(ix, iy + t) }).count();
+                assert!(run >= 55, "edge {edge} bar {n}: {run} px wide");
             }
-            let ty = if n % 2 == 0 { up } else { down };
-            assert!(px(&rgb, w, (x1 as i32 - d) as usize, ty) < 110, "B {n}");
-            let ty = if n % 2 == 0 { down } else { up };
-            assert!(px(&rgb, w, (x0 as i32 + d) as usize, ty) < 110, "D {n}");
         }
+        // the 0 bar is dark grey, the others black
+        assert!(px(&rgb, w, xc as usize, (y0 + 100) as usize) > 40 && px(&rgb, w, xc as usize, (y0 + 100) as usize) < 128);
+        assert_eq!(px(&rgb, w, (xc + pitch) as usize, (y0 + 100) as usize), 0);
+        // the labels under the bars are at least 30 px tall (ruler A turns them, so that is their width; B reads across)
+        let inner = (14.0f64 * 300.0 / 25.4) as i32;
+        for n in [-8i32, -3, 0, 2, 8] {
+            let cx = xc + n * pitch;
+            let cols = (cx - 29..cx + 29).filter(|&x| (y0 + inner + 5..y0 + inner + 150).any(|y| ink(x, y))).count();
+            assert!(cols >= 30, "A label {n}: {cols} px");
+        }
+        let rows = (yc - 29..yc + 29).filter(|&y| (x1 - inner - 150..x1 - inner - 5).any(|x| ink(x, y))).count();
+        assert!(rows >= 30, "B label 0: {rows} px");
+        // the big letters are at least 8 mm (95 px) tall
+        let hh = |x: i32, y: i32| {
+            let rows: Vec<i32> = (y - 80..y + 80).filter(|&yy| (x - 50..x + 50).any(|xx| ink(xx, yy))).collect();
+            rows.last().zip(rows.first()).map(|(l, f)| l - f + 1).unwrap_or(0)
+        };
+        let ly = yc - (6 * pitch + 29) - 90;
+        assert!(hh(x0 + 100, ly) >= 95 && hh(x1 - 100, ly) >= 95, "B and D letters");
     }
 
     #[test]

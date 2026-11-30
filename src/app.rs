@@ -774,7 +774,7 @@ impl App {
             if ui.add_enabled(self.busy.is_none(), egui::Button::new("Print calibration sheet")).clicked() {
                 print = true;
             }
-            ui.label(RichText::new("2. Tear off the tabs. At each edge, read the number lying exactly at the paper edge and type it in. Hold the sheet the way it came out (tabs top and bottom).").weak().small());
+            ui.label(RichText::new("2. Tear off the tabs. At each edge (A top, B right, C bottom, D left), find the last bar that still touches the edge. Type its number. Hold the sheet the way it came out (tabs top and bottom).").weak().small());
             let help = ["top edge", "right edge", "bottom edge", "left edge"];
             for (i, letter) in ["A", "B", "C", "D"].iter().enumerate() {
                 let max = settings::Calibration::RANGE_MM[i];
