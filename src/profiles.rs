@@ -21,6 +21,35 @@ pub fn description(data: &[u8], file: &Path) -> String {
     color::profile_description(data).filter(|d| !d.trim().is_empty()).unwrap_or_else(|| file.file_stem().unwrap_or_default().to_string_lossy().to_string())
 }
 
+/// Model numbers in a name: a short letter prefix, 3 to 5 digits, at most one letter (CP1500, S1100, 8000). Lowercase.
+fn model_tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| {
+            let digits = t.chars().filter(|c| c.is_ascii_digit()).count();
+            let pre = t.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+            let post = t.len() - pre - digits;
+            (3..=5).contains(&digits) && pre <= 3 && post <= 1 && t[pre..pre + digits].chars().all(|c| c.is_ascii_digit())
+        })
+        .map(String::from)
+        .collect()
+}
+
+/// Same model, tolerating the slipped zero some profile authors add or drop (CP15000 for CP1500).
+fn same_model(a: &str, b: &str) -> bool {
+    a.trim_end_matches('0') == b.trim_end_matches('0')
+}
+
+/// One plain line when the profile's name names a printer model and the printer's does not: PrintCraft cannot tell
+/// whether the colors still fit, so it warns and leaves the choice to the user.
+pub fn mismatch_note(profile_name: &str, printer_name: &str) -> Option<String> {
+    let (p, q) = (model_tokens(profile_name), model_tokens(printer_name));
+    if p.is_empty() || q.is_empty() || p.iter().any(|t| q.iter().any(|u| same_model(t, u))) {
+        return None;
+    }
+    Some(format!("Made for a {}: colors may be off.", p[0].to_uppercase()))
+}
+
 /// Validate `src` and copy it into `dir`; returns the new path.
 pub fn add(src: &Path, dir: &Path) -> Result<PathBuf, String> {
     let data = std::fs::read(src).map_err(|e| format!("Could not read that file: {e}"))?;
@@ -41,6 +70,17 @@ pub fn add(src: &Path, dir: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_for_another_model_is_flagged() {
+        let n = mismatch_note("Canon_Selphy_CP1200_srgb", "Canon SELPHY CP1500 - CUPS+Gutenprint v5.3.5").unwrap();
+        assert_eq!(n, "Made for a CP1200: colors may be off.");
+        assert!(mismatch_note("Canon Selphy CP1500 sRGB", "Canon SELPHY CP1500 - CUPS+Gutenprint v5.3.5").is_none());
+        assert!(mismatch_note("ICC-Profile165-CP15000.icc", "Canon SELPHY CP1500").is_none(), "typo of one zero is the same model");
+        assert!(mismatch_note("ICC-Profile165-CP1500", "Canon SELPHY CP1500").is_none());
+        assert!(mismatch_note("My paper profile", "Canon SELPHY CP1500").is_none());
+        assert!(mismatch_note("Canon_Selphy_CP1200_srgb", "Some Printer").is_none());
+    }
 
     #[test]
     fn rejects_screen_profiles_and_junk_with_plain_messages() {

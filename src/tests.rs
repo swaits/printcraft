@@ -217,6 +217,91 @@ fn gamut_check_switches_intent() {
     assert!(plan(&outside, None).driver_color);
 }
 
+// ---------------------------------------------------------------- printer profile: intent and soft proof
+
+const CP1200: &[u8] = include_bytes!("../tests/fixtures/Canon_Selphy_CP1200_srgb.icc");
+const PROPHOTO_FOR_TEST: Primaries = (((0.7347, 0.2653), (0.1596, 0.8404), (0.0366, 0.0001)), (0.3457, 0.3585));
+
+/// Linear working-space pixels of 8-bit values in the given RGB space.
+fn proxy_of(rgb8: &[[u8; 3]], space: Primaries, curve: Curve) -> Proxy {
+    let ctx = lcms2::ThreadContext::new();
+    let icc = rgb_profile_bytes(space, curve).unwrap();
+    let src = Profile::new_icc_context(&ctx, &icc).unwrap();
+    let work = rgb_profile_bytes(PROPHOTO_FOR_TEST, Curve::Linear).unwrap();
+    let work = Profile::new_icc_context(&ctx, &work).unwrap();
+    let tr: Transform<[u8; 3], [f32; 3], _> = Transform::new_flags_context(ctx.clone(), &src, PixelFormat::RGB_8, &work, PixelFormat::RGB_FLT, Intent::RelativeColorimetric, Flags::default()).unwrap();
+    let mut out = vec![[0f32; 3]; rgb8.len()];
+    tr.transform_pixels(rgb8, &mut out);
+    Proxy { w: rgb8.len(), h: 1, data: out.into_iter().flatten().collect(), scale: 1.0 }
+}
+
+/// A dark, mostly olive photo like the owner's DSC09605: a quarter of the pixels are darker than the printer's own
+/// black, the rest are dark to middle tones with modest color. Deterministic.
+fn dark_photo() -> Vec<[u8; 3]> {
+    (0..4000u32)
+        .map(|i| {
+            let t = (i.wrapping_mul(2654435761) >> 8) % 1000;
+            let f = t as f64 / 1000.0;
+            if i % 4 == 0 {
+                [(f * 22.0) as u8, (f * 24.0) as u8, (f * 14.0) as u8] // shadows, darker than the printer's black
+            } else {
+                [(25.0 + f * 110.0) as u8, (30.0 + f * 120.0) as u8, (12.0 + f * 60.0) as u8]
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn dark_photo_is_not_called_out_of_gamut_for_being_dark() {
+    let p = plan(&proxy_of(&dark_photo(), REC709, Curve::Srgb), Some(CP1200));
+    assert_eq!(p.intent, Intent::RelativeColorimetric, "{}", p.reason);
+}
+
+#[test]
+fn colors_the_printer_cannot_show_still_pick_perceptual() {
+    // fully saturated Display-P3 primaries and secondaries
+    let sat: Vec<[u8; 3]> = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255]].repeat(100);
+    let p = plan(&proxy_of(&sat, P3, Curve::Srgb), Some(CP1200));
+    assert_eq!(p.intent, Intent::Perceptual, "{}", p.reason);
+}
+
+fn srgb_lab(rgb: &[u8]) -> Vec<lcms2::CIELab> {
+    let ctx = lcms2::ThreadContext::new();
+    let lab = Profile::new_lab4_context(&ctx, &lcms2::CIExyY { x: 0.3457, y: 0.3585, Y: 1.0 }).unwrap();
+    let tr: Transform<[u8; 3], [f64; 3], _> = Transform::new_flags_context(ctx.clone(), &Profile::new_srgb_context(&ctx), PixelFormat::RGB_8, &lab, PixelFormat::Lab_DBL, Intent::RelativeColorimetric, Flags::default()).unwrap();
+    let px: Vec<[u8; 3]> = rgb.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let mut out = vec![[0f64; 3]; px.len()];
+    tr.transform_pixels(&px, &mut out);
+    out.into_iter().map(|v| lcms2::CIELab { L: v[0], a: v[1], b: v[2] }).collect()
+}
+
+#[test]
+fn soft_proof_shows_the_printers_black_and_real_color_changes() {
+    use lcms2::CIELabExt;
+    let mut px = dark_photo();
+    px.extend([[0, 0, 0], [255, 255, 255]]);
+    let proxy = proxy_of(&px, REC709, Curve::Srgb);
+    let rgb = |d: &Display| d.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>();
+    let plain = srgb_lab(&rgb(&render_display(&proxy, None, None).unwrap()));
+    let proofed = srgb_lab(&rgb(&render_display(&proxy, None, Some((CP1200, Intent::Perceptual))).unwrap()));
+    let mean = plain.iter().zip(&proofed).map(|(a, b)| a.cie2000_delta_e(b, 1.0, 1.0, 1.0)).sum::<f64>() / plain.len() as f64;
+    assert!(mean > 3.0, "mean DeltaE2000 proof vs plain {mean}");
+    let (black, white) = (proofed[proofed.len() - 2], proofed[proofed.len() - 1]);
+    assert!(black.L >= 12.0, "proofed black L* {}", black.L);
+    assert!(white.L > 97.0, "paper white shows as screen white, L* {}", white.L);
+}
+
+/// The owner's X-Rite profile is not redistributable, so it is read from his profile folder and the test is skipped without it.
+#[test]
+fn xrite_profile_with_its_tinted_black_still_gets_relative_colorimetric() {
+    let Some(icc) = std::env::var_os("HOME").and_then(|h| std::fs::read(std::path::Path::new(&h).join(".local/share/printcraft/profiles/ICC-Profile165-CP1500.icc")).ok()) else {
+        eprintln!("skipped: ICC-Profile165-CP1500.icc is not installed");
+        return;
+    };
+    let p = plan(&proxy_of(&dark_photo(), REC709, Curve::Srgb), Some(&icc));
+    assert_eq!(p.intent, Intent::RelativeColorimetric, "{}", p.reason);
+}
+
 // ---------------------------------------------------------------- IPP
 
 fn fixture_caps() -> cups::Caps {
@@ -643,7 +728,7 @@ fn fake_printer() -> (u16, ReqLog) {
 }
 
 fn selphy_caps() -> (cups::Caps, cups::Media) {
-    let media = cups::Media { name: "jpn_hagaki_100x148mm".into(), label: "4x6".into(), w: 10000, h: 14800, borderless: true, margins: [370, 250, 250, 370], source: Some("photo".into()), media_type: Some("photographic".into()), canvas_pt: None, borderless_option: false };
+    let media = cups::Media { name: "jpn_hagaki_100x148mm".into(), label: "4x6".into(), w: 10000, h: 14800, borderless: true, margins: [370, 250, 250, 370], source: Some("photo".into()), media_type: Some("photographic".into()), canvas_pt: None, borderless_option: false, raw_color_option: false };
     let caps = cups::Caps {
         media: vec![media.clone()],
         dpi_supported: vec![300],

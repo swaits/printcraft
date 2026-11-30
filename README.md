@@ -55,13 +55,22 @@ would receive and prints the job attributes; nothing is sent. The last printer a
    JPEG APP2, multi-segment). Untagged means sRGB. 8- and 16-bit input is kept at 16 bit.
 2. LittleCMS (statically linked) converts to a linear wide-gamut working space in floating point; the image is
    resampled there (Lanczos3) to the print pixel size (paper size x printer resolution).
-3. With a printer profile: relative colorimetric with black point compensation, unless more than 5% of pixels are
-   outside the printer gamut (lcms gamut check), then perceptual. The UI shows which intent was used and why.
-   Without one: converted to sRGB and labelled "Driver color (no printer profile)".
+3. With a printer profile: relative colorimetric with black point compensation, unless more than 5% of pixels hold
+   colors the printer cannot show, then perceptual. A pixel counts when the printer profile reproduces it more than
+   6 CIEDE2000 away from the original, after the original has had the same black point compensation (so shadows that
+   are merely darker than the printer's black do not count). The UI shows which intent was used and why.
+   Without a profile: converted to sRGB and labelled "Driver color (no printer profile)".
 4. Quantized to 8 bit only at the very end, with error-diffusion dithering, and sent as sRGB (what IPP Everywhere
    printers expect; a printer profile characterizes "RGB sent, what prints").
-5. Soft proof previews source -> printer profile -> display (display profile from `~/.config/printcraft/display.icc`
+5. Soft proof previews source -> printer profile (the intent the print will use, with black point compensation) ->
+   display, the last step relative colorimetric without black point compensation, so paper white shows as screen
+   white and the printer's black shows as its real lightness (display profile from `~/.config/printcraft/display.icc`
    if present, otherwise sRGB).
+6. On Gutenprint queues PrintCraft sends `StpColorCorrection=Raw` and `StpLegacyDyesubGamma=False` with every job,
+   with or without a profile, so the driver passes the pixels through (checked: its planes are 255 - RGB, no
+   difference) and PrintCraft alone manages color.
+7. A profile whose name carries a different printer model than the queue's (for example a CP1200 profile on a CP1500)
+   gets a one-line warning ("Made for a CP1200: colors may be off.") under the Profile control. It is not blocked.
 
 Printer profiles must be RGB output profiles (with PCS-to-device tables) describing the RGB you send to the printer.
 

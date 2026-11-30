@@ -51,6 +51,8 @@ pub struct Media {
     pub canvas_pt: Option<(f64, f64)>,
     /// Driver queue only: the PPD offers the StpBorderless switch.
     pub borderless_option: bool,
+    /// Driver queue only: the PPD offers Gutenprint's StpColorCorrection and StpLegacyDyesubGamma, so PrintCraft can switch the driver's own color handling off.
+    pub raw_color_option: bool,
 }
 
 impl Media {
@@ -138,7 +140,7 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
                     m.margins = mg;
                 }
             }
-            None => by_size.push(Media { label: crate::paper::label(&name, w, h), name, w, h, borderless, margins: margins.unwrap_or(default_margin), source: st.0, media_type: st.1, canvas_pt: None, borderless_option: false }),
+            None => by_size.push(Media { label: crate::paper::label(&name, w, h), name, w, h, borderless, margins: margins.unwrap_or(default_margin), source: st.0, media_type: st.1, canvas_pt: None, borderless_option: false, raw_color_option: false }),
         }
     };
     if let Some(db) = get(a, "media-col-database") {
@@ -365,6 +367,11 @@ fn canvas_job_attributes(j: &Job, mut v: Vec<IppAttribute>) -> Result<Vec<IppAtt
     v.push(attr("media", IppValue::new_name_without_language(j.media.name.as_str()).map_err(|e| e.to_string())?)?); // a PPD size name
     if j.media.borderless_option {
         v.push(attr("StpBorderless", IppValue::new_name_without_language("True").map_err(|e| e.to_string())?)?);
+    }
+    if j.media.raw_color_option {
+        // PrintCraft does the color management; the driver must pass the pixels through (measured: planes = 255 - RGB), whatever the queue's default is.
+        v.push(attr("StpColorCorrection", IppValue::new_name_without_language("Raw").map_err(|e| e.to_string())?)?);
+        v.push(attr("StpLegacyDyesubGamma", IppValue::new_name_without_language("False").map_err(|e| e.to_string())?)?);
     }
     v.push(attr("print-scaling", kw("none")?)?);
     Ok(v)

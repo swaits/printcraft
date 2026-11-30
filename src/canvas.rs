@@ -42,6 +42,11 @@ pub fn has_borderless_option(ppd: &str) -> bool {
     ppd.lines().any(|l| l.starts_with("*OpenUI *StpBorderless"))
 }
 
+/// Whether the PPD offers the Gutenprint switches that turn its color handling off.
+pub fn has_raw_color_options(ppd: &str) -> bool {
+    ["*OpenUI *StpColorCorrection", "*OpenUI *StpLegacyDyesubGamma"].iter().all(|o| ppd.lines().any(|l| l.starts_with(o)))
+}
+
 /// Print resolution of the PPD's default `*Resolution`, in dpi (300 when it says nothing).
 pub fn dpi(ppd: &str) -> i32 {
     let def = ppd.lines().find_map(|l| l.strip_prefix("*DefaultResolution:")).map(|v| v.trim().to_string());
@@ -112,6 +117,7 @@ pub fn caps_from_ppd(ppd: &str) -> Option<Caps> {
             media_type: None,
             canvas_pt: Some(p.canvas_pt),
             borderless_option: has_borderless_option(ppd),
+            raw_color_option: has_raw_color_options(ppd),
         })
         .collect();
     let d = dpi(ppd);
