@@ -159,6 +159,20 @@ pub fn note(ui: &mut Ui, text: &str, col: Color32, h: f32, wrap: bool) {
     });
 }
 
+/// A wrapped note that never exceeds its reserved height `h` (two lines): longer text ends in an ellipsis, and
+/// hovering shows the full text plus `tip` (the precise detail), so nothing can push the rows below it.
+pub fn note_capped(ui: &mut Ui, text: &str, tip: &str, col: Color32, h: f32) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    let width = rect.width() - LABEL_W;
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(egui::FontId::proportional(12.0), col));
+    job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 2, break_anywhere: false, overflow_character: Some('…') };
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    ui.painter().with_clip_rect(rect).galley(rect.min + vec2(LABEL_W, 0.0), galley, col);
+    if !tip.is_empty() {
+        resp.on_hover_text(format!("{text}\n{tip}"));
+    }
+}
+
 /// The drop-down chevron, for `ComboBox::icon`.
 pub fn chevron_icon(ui: &Ui, rect: Rect, _: &egui::style::WidgetVisuals, _open: bool) {
     chevron(ui.painter(), Pos2::new(rect.right() - 5.0, rect.center().y), LABEL);

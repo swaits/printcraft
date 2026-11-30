@@ -1099,14 +1099,13 @@ impl App {
             None if self.img.is_some() => "Photo: untagged, treated as sRGB".into(),
             None => "Photo: –".into(),
         };
-        let status = match &self.plan {
-            Some(p) if p.driver_color => p.reason.clone(),
-            Some(p) => format!("{}: {}", self.printer_icc.as_ref().map(|(n, _)| n.as_str()).unwrap_or(""), p.reason),
-            None => "Open a photo to see the color plan".into(),
+        let (status, tip) = match &self.plan {
+            Some(p) => (p.reason.clone(), p.detail.clone()),
+            None => ("Open a photo to see the color plan".into(), String::new()),
         };
         ui.add_space(-6.0);
         ui.spacing_mut().item_spacing.y = 2.0;
-        style::note(ui, &status, style::FG2, 30.0, true);
+        style::note_capped(ui, &status, &tip, style::FG2, 30.0);
         style::note(ui, &format!("{src}{version}"), style::LABEL, 16.0, false);
         ui.spacing_mut().item_spacing.y = style::GAP;
         if self.caps_ref().and_then(cups::pick_format) == Some("image/jpeg") {

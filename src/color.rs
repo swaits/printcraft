@@ -61,7 +61,10 @@ pub fn is_rgb(icc: &[u8]) -> bool {
 pub struct Plan {
     pub intent: Intent,
     pub driver_color: bool,
+    /// Plain-words status for the sidebar (two lines at most).
     pub reason: String,
+    /// Exact intent and percentage, for the hover text and diagnosis.
+    pub detail: String,
 }
 
 fn load_or_srgb(ctx: &ThreadContext, icc: Option<&[u8]>) -> Prof {
@@ -279,15 +282,19 @@ pub const CLIP_DE: f64 = 6.0;
 /// Choose the rendering intent: relative colorimetric with black point compensation unless real colors clip.
 pub fn plan(proxy: &Proxy, printer: Option<&[u8]>) -> Plan {
     let Some(icc) = printer.filter(|d| is_rgb(d)) else {
-        return Plan { intent: Intent::RelativeColorimetric, driver_color: true, reason: "Driver color (no printer profile)".into() };
+        return Plan { intent: Intent::RelativeColorimetric, driver_color: true, reason: "The printer driver handles color.".into(), detail: "Driver color (no printer profile)".into() };
     };
     let share = clipped_share(proxy, icc).unwrap_or(0.0);
-    let (intent, reason) = if share > OOG_THRESHOLD {
-        (Intent::Perceptual, format!("{:.1}% of the colors are beyond what this printer can show (> {:.0}%): perceptual", share * 100.0, OOG_THRESHOLD * 100.0))
+    let pct = share * 100.0;
+    let (intent, reason, how) = if share > OOG_THRESHOLD {
+        (Intent::Perceptual, format!("Many colors ({pct:.0}%) are beyond this printer, so the whole photo is gently adjusted to keep them in proportion."), format!("perceptual (more than {:.0}% beyond the printer)", OOG_THRESHOLD * 100.0))
+    } else if share >= 0.005 {
+        (Intent::RelativeColorimetric, format!("A few colors ({pct:.0}%) are beyond this printer; they're matched to the nearest it can print."), "relative colorimetric + black point compensation".into())
     } else {
-        (Intent::RelativeColorimetric, format!("{:.1}% of the colors are beyond what this printer can show: relative colorimetric + black point compensation", share * 100.0))
+        (Intent::RelativeColorimetric, "All colors fit this printer.".into(), "relative colorimetric + black point compensation".into())
     };
-    Plan { intent, driver_color: false, reason }
+    let detail = format!("{pct:.1}% of the colors are beyond what this printer can show: {how}");
+    Plan { intent, driver_color: false, reason, detail }
 }
 
 /// Share of pixels the printer cannot reproduce. Each pixel is sent through the printer profile (relative
