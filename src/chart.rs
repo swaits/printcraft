@@ -35,6 +35,29 @@ impl Canvas {
             self.dark(x as isize, y as isize, 1.0);
         }
     }
+    /// Line from (ax, ay) to (bx, by), `t` px thick, anti-aliased.
+    fn seg(&mut self, ax: f64, ay: f64, bx: f64, by: f64, t: f64) {
+        let pad = t / 2.0 + 1.0;
+        let (xa, xb, ya, yb) = ((ax.min(bx) - pad).floor() as isize, (ax.max(bx) + pad).ceil() as isize, (ay.min(by) - pad).floor() as isize, (ay.max(by) + pad).ceil() as isize);
+        let (dx, dy) = (bx - ax, by - ay);
+        let l2 = (dx * dx + dy * dy).max(1e-9);
+        for y in ya..=yb {
+            for x in xa..=xb {
+                let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                let k = (((px - ax) * dx + (py - ay) * dy) / l2).clamp(0.0, 1.0);
+                let d = ((px - ax - k * dx).powi(2) + (py - ay - k * dy).powi(2)).sqrt();
+                let cov = (t / 2.0 + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.dark(x, y, cov as f32);
+                }
+            }
+        }
+    }
+    fn text_w(&self, s: &str, size: f32) -> f32 {
+        let Ok(font) = FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR) else { return 0.0 };
+        let sc = font.as_scaled(PxScale::from(size));
+        s.chars().map(|c| sc.h_advance(font.glyph_id(c))).sum()
+    }
     /// Bold text; `(cx, cy)` is the centre, or with `left` the left end of the middle of the line.
     fn text(&mut self, s: &str, cx: f64, cy: f64, size: f32, left: bool) {
         let Ok(font) = FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR) else { return };
@@ -93,13 +116,98 @@ pub fn chart(w: usize, h: usize, dpi: f64, name: &str) -> Vec<u8> {
     chart_on(w, h, dpi, name, Card { x0: 0, y0: 0, x1: w - 1, y1: h - 1, out_mm: 0, in_mm: 12 })
 }
 
-/// Chart for a canvas queue: `w` x `h` px canvas, the card at `card_mm` (w, h) offset `off_mm` from the canvas edges.
-/// Rulers are measured from the card edge: inward 1..10 mm, outward -1..-5 mm (into the bleed and the tab).
-pub fn canvas_chart(w: usize, h: usize, dpi: f64, name: &str, card_mm: (f64, f64), off_mm: (f64, f64)) -> Vec<u8> {
-    let (x0, y0) = (mm_px(off_mm.0, dpi), mm_px(off_mm.1, dpi));
-    let card = Card { x0, y0, x1: x0 + mm_px(card_mm.0, dpi) - 1, y1: y0 + mm_px(card_mm.1, dpi) - 1, out_mm: 5, in_mm: 10 };
-    chart_on(w, h, dpi, name, card)
+/// Calibration sheet for a canvas queue: `w` x `h` px canvas, the assumed card at `card_mm` (w, h) offset `off_mm`
+/// from the canvas edges. One ruler per edge at its middle, each with a big letter: A top, B right, C bottom, D left, as
+/// the card comes out of the printer. Reading: the number at the torn edge, measured from the assumed card edge; positive
+/// is inward (the edge cut into the card), negative is paper beyond it. A and C read -4..+4 mm, B and D -3..+3 mm, every
+/// half millimetre. Every line has its own thin leader to a label in a column or row of its own, so a 2.5 mm number
+/// needs no more room than a half-millimetre tick: whole millimetres are labelled on one side, half millimetres on the other.
+pub fn canvas_chart(w: usize, h: usize, dpi: f64, printer: &str, paper: &str, card_mm: (f64, f64), off_mm: (f64, f64)) -> Vec<u8> {
+    let mut c = Canvas { w, h, rgb: vec![255; w * h * 3] };
+    let s = dpi / 300.0;
+    let mm = dpi / 25.4;
+    let (x0, y0) = (mm_px(off_mm.0, dpi) as f64, mm_px(off_mm.1, dpi) as f64);
+    let (cw, ch) = (mm_px(card_mm.0, dpi) as f64, mm_px(card_mm.1, dpi) as f64);
+    let (x1, y1) = (x0 + cw - 1.0, y0 + ch - 1.0);
+    let (xc, yc) = (x0 + cw / 2.0, y0 + ch / 2.0);
+    let (fs, big) = (LABEL_PX * s as f32, BIG_PX * s as f32);
+    let (stub, diag) = (60.0 * s, 50.0 * s);
+    // the card edge, thin, so a reading of 0 has a line to compare with
+    for (ax, ay, bx, by) in [(x0, y0, x1, y0), (x0, y1, x1, y1), (x0, y0, x0, y1), (x1, y0, x1, y1)] {
+        c.seg(ax, ay, bx, by, 1.0);
+    }
+    let name = |n: i32| -> String {
+        let (sign, v) = (if n > 0 { "+" } else if n < 0 { "-" } else { "" }, n.abs());
+        format!("{sign}{}{}", v / 2, if v % 2 == 1 { ".5" } else { "" })
+    };
+    // top and bottom: ticks run along x from a vertical spine at the middle; labels in two columns, whole mm to the right
+    for (top, lim) in [(true, 8), (false, 8)] {
+        let dir = if top { 1.0 } else { -1.0 };
+        let edge = if top { y0 } else { y1 };
+        let row0 = edge + dir * 30.0 * s;
+        c.seg(xc, edge - dir * 4.0 * mm, xc, edge + dir * 4.0 * mm, 2.0 * s);
+        for n in -lim..=lim {
+            let ty = (edge + dir * (n as f64 / 2.0 * mm)).round();
+            let whole = n % 2 == 0;
+            let side = if whole { 1.0 } else { -1.0 };
+            let ry = row0 + dir * (n + 8) as f64 * 23.0 * s;
+            let (sx, ex) = (xc + side * stub, xc + side * (stub + diag));
+            c.seg(xc, ty, sx, ty, if whole { 3.0 * s } else { 1.6 * s });
+            c.seg(sx, ty, ex, ry, 1.6 * s);
+            let t = name(n);
+            let tw = c.text_w(&t, fs) as f64;
+            let lx = if whole { ex + 8.0 * s } else { ex - 8.0 * s - tw };
+            c.text(&t, lx, ry, fs, true);
+        }
+        let ly = edge + dir * 150.0 * s;
+        c.text(if top { "A" } else { "C" }, xc, ly, big, false);
+    }
+    // left and right: ticks run along y from a horizontal spine at the middle; the right edge puts whole mm above, the left below
+    for right in [true, false] {
+        let dir = if right { -1.0 } else { 1.0 }; // inward along x
+        let edge = if right { x1 } else { x0 };
+        let up = if right { -1.0 } else { 1.0 }; // side of the whole-mm labels
+        c.seg(edge - 3.0 * mm, yc, edge + 3.0 * mm, yc, 2.0 * s);
+        for n in -6..=6 {
+            let tx = (edge + dir * (n as f64 / 2.0 * mm)).round();
+            let whole = n % 2 == 0;
+            let side = if whole { up } else { -up };
+            // whole mm in a row nearer the spine than the half mm, so the two rows never read as one line
+            let row = if whole { 140.0 } else { 190.0 };
+            let (ry0, ry1) = (yc + side * 70.0 * s, yc + side * (row - 26.0) * s);
+            let lx = if whole { edge + dir * (215.0 * s + n as f64 / 2.0 * 62.0 * s) } else { edge + dir * (370.0 * s + n as f64 / 2.0 * 124.0 * s) };
+            c.seg(tx, yc, tx, ry0, if whole { 3.0 * s } else { 1.6 * s });
+            c.seg(tx, ry0, lx, ry1, 1.6 * s);
+            c.text(&name(n), lx, yc + side * row * s, fs, false);
+        }
+        c.text(if right { "B" } else { "D" }, edge + dir * 140.0 * s, yc, big, false);
+    }
+    // title and how to read it, in capitals so every letter is as tall as a digit
+    let up = |t: &str| t.to_uppercase();
+    let mut y = y0 + 462.0 * s;
+    let title = format!("{}, {}", printer, paper);
+    let fit = |t: &str, size: f32| size.min((cw as f32 - 60.0 * s as f32) / (t.chars().count() as f32 * 0.6));
+    for t in [up("PrintCraft calibration"), up(&title), up("Read the number at each torn"), up("edge: A, B, C, D")] {
+        let sz = fit(&t, fs).max(fs * 0.9);
+        c.text(&t, xc, y, sz, false);
+        y += 50.0 * s;
+    }
+    let mut y = y0 + 1190.0 * s;
+    for t in ["+ : EDGE CUT INTO THE CARD", "- : PAPER BEYOND THE CARD", "THIS WAY UP: TABS TOP AND BOTTOM"] {
+        c.text(t, xc, y, fs, false);
+        y += 50.0 * s;
+    }
+    // "this way up" arrow on the left of the hint block
+    c.seg(x0 + 50.0 * s, y0 + 1290.0 * s, x0 + 50.0 * s, y0 + 1170.0 * s, 4.0 * s);
+    c.seg(x0 + 50.0 * s, y0 + 1160.0 * s, x0 + 25.0 * s, y0 + 1200.0 * s, 4.0 * s);
+    c.seg(x0 + 50.0 * s, y0 + 1160.0 * s, x0 + 75.0 * s, y0 + 1200.0 * s, 4.0 * s);
+    c.rgb
 }
+
+/// Digits and capitals: 50 px type has 31 px high digits, over the 30 px (2.5 mm at 300 dpi) cap height.
+pub const LABEL_PX: f32 = 50.0;
+/// The ruler letters: cap height about 8.5 mm.
+pub const BIG_PX: f32 = 155.0;
 
 fn chart_on(w: usize, h: usize, dpi: f64, name: &str, card: Card) -> Vec<u8> {
     let mut c = Canvas { w, h, rgb: vec![255; w * h * 3] };
@@ -181,11 +289,12 @@ pub fn page(dpi: u32, name: &str) -> (Vec<u8>, usize, usize) {
     (chart(w, h, dpi as f64, name), w, h)
 }
 
-/// The chart for a canvas queue's paper at `dpi`: (pixels, w, h). The page is the canvas; rulers start at the card edge.
-pub fn canvas_page(dpi: u32, name: &str, p: &crate::canvas::CanvasPaper) -> (Vec<u8>, usize, usize) {
+/// The calibration sheet for a canvas queue's paper at `dpi`: (pixels, w, h). The page is the canvas; rulers start at
+/// the assumed card edge (always the uncalibrated card, so readings stay comparable between sheets).
+pub fn canvas_page(dpi: u32, printer: &str, paper_label: &str, p: &crate::canvas::CanvasPaper) -> (Vec<u8>, usize, usize) {
     let px = |pt: f64| (pt / 72.0 * dpi as f64).round() as usize;
     let (w, h) = (px(p.canvas_pt.0), px(p.canvas_pt.1));
-    (canvas_chart(w, h, dpi as f64, name, p.card_mm, p.offset_mm()), w, h)
+    (canvas_chart(w, h, dpi as f64, printer, paper_label, p.card_mm, p.offset_mm()), w, h)
 }
 
 /// A bare CUPS queue name or an ipp/http URI of a queue on this computer, as the URI the app uses for it.
@@ -214,12 +323,12 @@ pub struct ChartJob {
 
 /// Chart for a printer's capabilities: a canvas queue (Gutenprint) gets the canvas chart on its 100 x 148 mm paper, any
 /// other printer the chart on a 100 x 148 mm borderless sheet.
-pub fn plan_chart(caps: crate::cups::Caps, short: &str) -> Result<ChartJob, String> {
+pub fn plan_chart(caps: crate::cups::Caps, short: &str, queue: &str) -> Result<ChartJob, String> {
     let format = crate::cups::format_of(short).filter(|f| caps.formats.iter().any(|x| x == f)).ok_or_else(|| format!("the printer does not list a {short} format"))?;
     let dpi = crate::cups::pick_dpi(&caps);
     let (media, rgb, w, h) = match caps.media.iter().find(|m| m.w == 10000 && m.h == 14800 && m.canvas_pt.is_some()) {
         Some(m) => {
-            let (rgb, w, h) = canvas_page(dpi, short, &crate::canvas::CanvasPaper::from_media(m).ok_or("canvas paper")?);
+            let (rgb, w, h) = canvas_page(dpi, queue, &m.label, &crate::canvas::CanvasPaper::from_media(m).ok_or("canvas paper")?);
             (m.clone(), rgb, w, h)
         }
         None => {
@@ -244,7 +353,7 @@ pub fn describe_job(uri: &str, j: &ChartJob) -> Result<String, String> {
 pub fn print_chart(arg: &str, short: &str, dry_run: bool) -> Result<(), String> {
     let uri = normalize_uri(arg);
     let uri = uri.as_str();
-    let j = plan_chart(crate::cups::get_caps(uri)?, short)?;
+    let j = plan_chart(crate::cups::get_caps(uri)?, short, crate::canvas::queue_name(uri).unwrap_or("printer"))?;
     if dry_run {
         println!("{}", describe_job(uri, &j)?);
         return Ok(());
@@ -296,51 +405,51 @@ mod tests {
         assert!(ink > 500, "format name drawn: {ink}");
     }
 
+    /// Height in px of the dark pixels in the box (x0..x1, y0..y1), and how many there are.
+    fn ink_h(rgb: &[u8], w: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> (usize, usize) {
+        let rows: Vec<usize> = (y0..y1).filter(|&y| (x0..x1).any(|x| px(rgb, w, x, y) < 128)).collect();
+        (rows.last().zip(rows.first()).map(|(l, f)| l - f + 1).unwrap_or(0), rows.len())
+    }
+
     #[test]
-    fn canvas_rulers_start_at_the_card_edge_and_go_both_ways() {
+    fn calibration_sheet_has_big_labels_and_a_tick_for_every_half_millimetre() {
         let ppd = String::from_utf8_lossy(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/canon_selphy_cp1500_gutenprint.ppd")).unwrap()).into_owned();
         let paper = crate::canvas::canvas_papers(&ppd).remove(0);
-        let (rgb, w, h) = canvas_page(300, "pwg", &paper);
+        let (rgb, w, h) = canvas_page(300, "Canon_SELPHY_CP1500", "4 × 6 in", &paper);
         assert_eq!((w, h), (1248, 1872));
-        let (x0, y0) = (33usize, 62usize); // the card: 1181 x 1748 px
-        let (x1, y1) = (x0 + 1181 - 1, y0 + 1748 - 1);
-        let tx = x0 + ruler_start(1181, 0.25) + 3; // a column inside the top and bottom rulers
-        let ty = y0 + ruler_start(1748, 0.25) + 3; // a row inside the left and right rulers
-        // card outline
-        assert_eq!((px(&rgb, w, x0, 900), px(&rgb, w, x1, 900), px(&rgb, w, 600, y0), px(&rgb, w, 600, y1)), (0, 0, 0, 0));
-        assert_eq!((px(&rgb, w, x0 - 1, 900), px(&rgb, w, x1 + 1, 900), px(&rgb, w, 600, y0 - 1), px(&rgb, w, 600, y1 + 1)), (255, 255, 255, 255), "nothing right beside the outline");
-        // ticks inward (1..10 mm) and outward (-1..-5 mm, those that lie on the canvas) from the card edge, on all four edges
-        for mm in 1..=10 {
-            let o = mm_px(mm as f64, 300.0);
-            assert_eq!(px(&rgb, w, tx, y0 + o), 0, "top +{mm}");
-            assert_eq!(px(&rgb, w, tx, y1 - o), 0, "bottom +{mm}");
-            assert_eq!(px(&rgb, w, x0 + o, ty), 0, "left +{mm}");
-            assert_eq!(px(&rgb, w, x1 - o, ty), 0, "right +{mm}");
+        let (x0, y0, xc) = (33usize, 62usize, 623usize);
+        // every digit is at least 2.5 mm (30 px) tall: the "+1" label of ruler A (reading +1 is the 11th row of 23 px)
+        let (hh, _) = ink_h(&rgb, w, 745, 800, y0 + 30 + 10 * 23 - 24, y0 + 30 + 10 * 23 + 24);
+        assert!(hh >= 30, "label height {hh} px");
+        // and the "-4" at the far end of the same side
+        let (hh, _) = ink_h(&rgb, w, 745, 800, y0 + 30 - 24, y0 + 30 + 24);
+        assert!(hh >= 30, "-4 label height {hh} px");
+        // the big letters are at least 8 mm (95 px) tall
+        for (name, bx, by) in [("A", xc, y0 + 150), ("C", xc, y0 + 1747 - 150), ("D", x0 + 140, y0 + 874), ("B", x0 + 1180 - 140, y0 + 874)] {
+            let (hh, _) = ink_h(&rgb, w, bx - 50, bx + 50, by - 70, by + 70);
+            assert!(hh >= 95, "{name} is {hh} px tall");
         }
-        for mm in 1..=5 {
-            let o = mm_px(mm as f64, 300.0);
-            assert_eq!(px(&rgb, w, tx, y0 - o), 0, "top -{mm}");
-            assert_eq!(px(&rgb, w, tx, y1 + o), 0, "bottom -{mm}");
+        // ticks: one per half millimetre on every ruler, at the right pixel from the card edge (A: from the top, C: from the bottom)
+        let y1 = y0 + 1748 - 1;
+        for n in -8..=8i32 {
+            let d = (n as f64 / 2.0 * 300.0 / 25.4).round() as i32;
+            let side = if n % 2 == 0 { 20 } else { -20 };
+            let tx = (xc as i32 + side) as usize;
+            assert!(px(&rgb, w, tx, (y0 as i32 + d) as usize) < 110, "A {n}");
+            assert!(px(&rgb, w, tx, (y1 as i32 - d) as usize) < 110, "C {n}");
         }
-        for mm in 1..=2 {
-            let o = mm_px(mm as f64, 300.0);
-            assert_eq!(px(&rgb, w, x0 - o, ty), 0, "left -{mm}");
-            assert_eq!(px(&rgb, w, x1 + o, ty), 0, "right -{mm}");
+        let (x1, yc) = (x0 + 1181 - 1, y0 + 874);
+        for n in -6..=6i32 {
+            let d = (n as f64 / 2.0 * 300.0 / 25.4).round() as i32;
+            let (up, down) = (yc - 30, yc + 30);
+            if n.abs() == 6 {
+                continue; // that tick lies just off the canvas, which the sheet allows
+            }
+            let ty = if n % 2 == 0 { up } else { down };
+            assert!(px(&rgb, w, (x1 as i32 - d) as usize, ty) < 110, "B {n}");
+            let ty = if n % 2 == 0 { down } else { up };
+            assert!(px(&rgb, w, (x0 as i32 + d) as usize, ty) < 110, "D {n}");
         }
-        // between ticks it is white, and a half millimetre tick is shorter than a whole one
-        assert_eq!(px(&rgb, w, tx, y0 + 9), 255);
-        assert_eq!(px(&rgb, w, tx + 40, y0 + mm_px(1.0, 300.0)), 0);
-        assert_eq!(px(&rgb, w, tx + 40, y0 + 6), 255);
-        // the rulers sit at 25 / 50 / 75 % of each edge
-        for f in ALONG {
-            assert_eq!(px(&rgb, w, x0 + ruler_start(1181, f) + 3, y0 + 12), 0, "top ruler at {f}");
-            assert_eq!(px(&rgb, w, x0 + 12, y0 + ruler_start(1748, f) + 3), 0, "left ruler at {f}");
-        }
-        // labels (TOP, BOTTOM, LEFT, RIGHT, the name) left ink inside the card
-        let ink = |x0: usize, x1: usize, y0: usize, y1: usize| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| px(&rgb, w, x, y) < 128).count();
-        assert!(ink(450, 800, 62 + 16 * 12 + 10, 62 + 16 * 12 + 70) > 150, "TOP drawn");
-        assert!(ink(450, 800, 62 + 1748 - 16 * 12 - 90, 62 + 1748 - 16 * 12 - 10) > 150, "BOTTOM drawn");
-        assert!(ink(400, 900, 62 + 874 - 230, 62 + 874 - 130) > 500, "name drawn");
     }
 
     #[test]
@@ -359,7 +468,7 @@ mod tests {
         }
         assert_eq!(normalize_uri("http://127.0.0.1:60000/ipp/print"), "http://127.0.0.1:60000/ipp/print");
         let ppd = String::from_utf8_lossy(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/canon_selphy_cp1500_gutenprint.ppd")).unwrap()).into_owned();
-        let j = plan_chart(crate::canvas::caps_from_ppd(&ppd).unwrap(), "pwg").unwrap();
+        let j = plan_chart(crate::canvas::caps_from_ppd(&ppd).unwrap(), "pwg", "Canon_SELPHY_CP1500").unwrap();
         assert_eq!((j.w, j.h, j.format), (1248, 1872, "image/pwg-raster"));
         let d = describe_job(&normalize_uri("Canon_SELPHY_CP1500"), &j).unwrap();
         for want in ["media = Postcard", "StpBorderless = True", "print-scaling = none", "document-format = image/pwg-raster", "raster: 1248 x 1872 px at 300 dpi (canvas chart)"] {

@@ -34,6 +34,13 @@ and print it with careful color management. No printer driver packages are neede
   (or Apple URF); JPEG (quality 98) only if the printer offers nothing lossless. The job asks for
   `print-scaling=none` so nothing re-scales it.
 
+## Calibrate (Gutenprint canvas queues, such as the Canon SELPHY)
+
+Calibrate… next to the printer prints a calibration sheet (rulers A top, B right, C bottom, D left, digits at least 2.5 mm
+tall). Tear it and type the number at each torn edge (+ is cut into the card, - is paper beyond it); Save keeps it per printer
+and paper in `printers.toml`. Layout, preview trim line and bleed (0.5 mm calibrated, 1.5 mm not) then use the measured card.
+Driverless printers are not calibrated. The last printer and the folder photos were opened from are restored at start.
+
 ## Color pipeline
 
 1. Read the embedded ICC profile (PNG iCCP, also cICP/sRGB, and gAMA/cHRM only when there is no profile; TIFF tag 34675;

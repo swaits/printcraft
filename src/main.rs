@@ -24,7 +24,7 @@ fn chart_commands() -> bool {
         let canvas = a.iter().position(|x| x == "--canvas").map(|i| a.get(i + 1).filter(|v| !v.starts_with("--")).cloned());
         let (rgb, w, h, what) = match canvas.map(canvas_paper) {
             Some(Ok(p)) => {
-                let (rgb, w, h) = printcraft::chart::canvas_page(300, &name, &p);
+                let (rgb, w, h) = printcraft::chart::canvas_page(300, &name, "4 × 6 in", &p);
                 (rgb, w, h, format!("canvas, card {} x {} mm centred", p.card_mm.0, p.card_mm.1))
             }
             Some(Err(e)) => {

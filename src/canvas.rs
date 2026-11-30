@@ -3,6 +3,7 @@
 //! PPD; the card is the paper's nominal size, centred in the canvas, and the photo bleeds past the card edge by `BLEED_MM`.
 
 use crate::cups::{Caps, Media};
+pub use crate::settings::Calibration;
 
 /// How far a borderless photo extends past the card edge into the canvas (the part that is torn off).
 pub const BLEED_MM: f64 = 1.5;
@@ -120,11 +121,29 @@ pub fn caps_from_ppd(ppd: &str) -> Option<Caps> {
 
 /// The canvas of `m` laid out as a sheet (turned for a landscape photo): the page is the canvas, and the margins leave
 /// exactly the centred card as the printable area.
-pub fn paper(m: &Media, land: bool) -> crate::sheet::Paper {
+/// With a calibration the card is the measured one: each reading moves that edge inward (negative: outward).
+pub fn paper(m: &Media, land: bool, cal: Option<&Calibration>) -> crate::sheet::Paper {
     let p = CanvasPaper::from_media(m).expect("a canvas paper");
     let ((cw, ch), (ox, oy)) = (p.canvas_mm(), p.offset_mm());
-    let g = crate::layout::page_margins(crate::layout::Margins { l: ox, r: ox, t: oy, b: oy }, land);
+    let [a, b, c, d] = cal.map(Calibration::readings).unwrap_or_default();
+    // an edge never lies outside the canvas
+    let mg = |v: f64| v.max(0.0);
+    let g = crate::layout::page_margins(crate::layout::Margins { l: mg(ox + d), r: mg(ox + b), t: mg(oy + a), b: mg(oy + c) }, land);
     (if land { (ch, cw) } else { (cw, ch) }, [g.l, g.r, g.t, g.b])
+}
+
+/// The card inside the portrait canvas as (x, y, w, h) in mm, from the left and top canvas edge.
+pub fn card_mm(m: &Media, cal: Option<&Calibration>) -> (f64, f64, f64, f64) {
+    let p = CanvasPaper::from_media(m).expect("a canvas paper");
+    let ((cw, ch), (ox, oy)) = (p.canvas_mm(), p.offset_mm());
+    let [a, b, c, d] = cal.map(Calibration::readings).unwrap_or_default();
+    let (x, y) = ((ox + d).max(0.0), (oy + a).max(0.0));
+    (x, y, cw - x - (ox + b).max(0.0), ch - y - (oy + c).max(0.0))
+}
+
+/// Bleed past the card edge: 1.5 mm for the assumed card, the calibration's own when the card is measured.
+pub fn bleed_mm(cal: Option<&Calibration>) -> f64 {
+    cal.map(|c| c.bleed).unwrap_or(BLEED_MM)
 }
 
 /// Queue name when `uri` is a CUPS queue on this computer.
@@ -185,6 +204,54 @@ mod tests {
         assert_eq!(p[2].card_mm, (54.0, 86.0));
     }
 
+    fn selphy_card(cal: Option<&Calibration>) -> (f64, f64, f64, f64) {
+        card_mm(&caps_from_ppd(&ppd()).unwrap().media[0], cal)
+    }
+    fn cal(r: [f64; 4]) -> Calibration {
+        Calibration::new(r, 0.5, "2026-11-30".into())
+    }
+
+    #[test]
+    fn a_reading_at_a_moves_only_the_top_edge_by_that_many_mm() {
+        use crate::layout::Crop;
+        use crate::sheet::{plan, to_px, Size};
+        let m = caps_from_ppd(&ppd()).unwrap().media[0].clone();
+        let (x0, y0, w0, h0) = selphy_card(None);
+        let (x1, y1, w1, h1) = selphy_card(Some(&cal([1.0, 0.0, 0.0, 0.0])));
+        assert!((y1 - y0 - 1.0).abs() < 1e-12 && (h0 - h1 - 1.0).abs() < 1e-12 && x1 == x0 && w1 == w0, "{y0} {y1} {h0} {h1}");
+        // in pixels: the card's top is 1 mm = 11.81 px lower, left, right and bottom stay
+        let px = |c: Option<&Calibration>, land: bool| {
+            let (sheet, margins) = paper(&m, land, c);
+            let i = crate::sheet::Input { sheet, margins, border: crate::sheet::Border::None, size: Size::Full, img: (2000, 3000), count: None, marks: None, bleed: 0.0 };
+            to_px(&plan(&i), 300.0, (2000, 3000), Crop::default()).frames[0]
+        };
+        let (b, a) = (px(None, false), px(Some(&cal([1.0, 0.0, 0.0, 0.0])), false));
+        assert_eq!(b, (33, 62, 1181, 1748));
+        assert_eq!((a.0, a.1 + a.3, a.0 + a.2), (b.0, b.1 + b.3, b.0 + b.2), "left, bottom and right stay");
+        assert!(((a.1 as f64 - b.1 as f64) - 11.81).abs() <= 1.0, "top moved {} px", a.1 - b.1);
+    }
+
+    #[test]
+    fn readings_at_a_and_c_set_the_card_height_and_offset() {
+        let (_, y, _, h) = selphy_card(Some(&cal([-0.5, 0.0, 0.9, 0.0])));
+        // 0.9 is not a half millimetre: readings are taken in half millimetres, so 1.0
+        let (_, y0, _, h0) = selphy_card(None);
+        assert!((y - (y0 - 0.5)).abs() < 1e-12 && (h - (h0 + 0.5 - 1.0)).abs() < 1e-12, "{y} {h}");
+        let c = Calibration { a: -0.5, c: 0.9, ..cal([0.0; 4]) };
+        let (_, y, _, h) = selphy_card(Some(&c));
+        assert!((y - (y0 - 0.5)).abs() < 1e-12 && (h - (h0 + 0.5 - 0.9)).abs() < 1e-12, "exact when set directly: {y} {h}");
+    }
+
+    #[test]
+    fn zero_readings_give_todays_layout_bit_for_bit() {
+        let m = caps_from_ppd(&ppd()).unwrap().media[0].clone();
+        for land in [false, true] {
+            assert_eq!(paper(&m, land, Some(&cal([0.0; 4]))), paper(&m, land, None));
+        }
+        assert_eq!(bleed_mm(None), 1.5);
+        assert_eq!(bleed_mm(Some(&cal([0.0; 4]))), 0.5);
+    }
+
     #[test]
     fn caps_use_plain_names_and_the_pwg_raster_format() {
         let c = caps_from_ppd(&ppd()).unwrap();
@@ -207,7 +274,7 @@ mod tests {
     fn selphy_input(size: crate::sheet::Size, img: (usize, usize), bleed: f64) -> crate::sheet::Input {
         let c = caps_from_ppd(&ppd()).unwrap();
         let land = img.0 > img.1;
-        let (sheet, margins) = paper(&c.media[0], land);
+        let (sheet, margins) = paper(&c.media[0], land, None);
         crate::sheet::Input { sheet, margins, border: crate::sheet::Border::None, size, img, count: None, marks: None, bleed }
     }
 

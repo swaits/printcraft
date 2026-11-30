@@ -7,7 +7,7 @@ use crate::imgio::{self, Image};
 use crate::layout::{self, Crop, Margins};
 use crate::settings::{self, Store};
 use crate::sheet::{self, Border, Size};
-use crate::{canvas, discover, job, profiles, quiet, theme};
+use crate::{canvas, chart, discover, job, profiles, quiet, theme};
 use eframe::egui::{self, Align2, Color32, RichText, Sense, Stroke, StrokeKind};
 use lcms2::Intent;
 use std::path::{Path, PathBuf};
@@ -67,6 +67,12 @@ pub struct App {
     store: Store,
     store_path: PathBuf,
     prefs_dirty: bool,
+    /// The owner picked the printer by hand (the automatic choice must not override that).
+    user_picked: bool,
+    calib_open: bool,
+    calib_edit: [f64; 4],
+    calib_bleed: f64,
+    shot_calib: bool,
     printer_icc: Option<(String, Vec<u8>)>,
     plan: Option<Plan>,
     soft_proof: bool,
@@ -120,6 +126,29 @@ pub fn match_profile(profiles: &[(String, PathBuf)], p: &Printer) -> Option<usiz
     profiles.iter().enumerate().map(|(i, (stem, _))| (score(stem), i)).filter(|(s, _)| *s > 0).max_by_key(|(s, i)| (*s, std::cmp::Reverse(*i))).map(|(_, i)| i)
 }
 
+/// Index of the printer that was used last, by its key or, when the key changed between lists, by its name.
+pub fn last_printer_index(printers: &[Printer], store: &Store) -> Option<usize> {
+    let key = store.last_printer.as_deref()?;
+    printers.iter().position(|p| settings::printer_key(p.uuid.as_deref(), &p.name) == key).or_else(|| {
+        let name = store.last_printer_name.as_deref()?;
+        printers.iter().position(|p| p.name == name || settings::printer_key(None, &p.name) == key)
+    })
+}
+
+/// Which printer to select automatically when a list arrives: the one used last (also when it only shows up in a later
+/// list than the first one, as long as the owner has not picked another by hand), else the first. `None`: leave it.
+pub fn auto_choice(printers: &[Printer], sel: Option<usize>, user_picked: bool, store: &Store) -> Option<usize> {
+    if printers.is_empty() {
+        return None;
+    }
+    let last = last_printer_index(printers, store);
+    match sel {
+        None => Some(last.unwrap_or(0)),
+        Some(i) if !user_picked && last.is_some_and(|l| l != i) => last,
+        Some(_) => None,
+    }
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, arg: Option<PathBuf>) -> App {
         let (bg, accent) = theme::apply(&cc.egui_ctx, &theme::load());
@@ -128,7 +157,7 @@ impl App {
         let display_icc = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join(".config/printcraft/display.icc")).ok()).filter(|d| color::is_rgb(d));
         let mut app = App {
             tx, rx, accent, img: None, rot: 0, proxy: None, path: None, color_gen: 0, plan_dirty: false, disp_dirty: false, shown_proof: false, printers: vec![], searching: false, usb_hint: None, sel: None, caps: None, media_idx: 0,
-            size: Size::Full, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], profile: None, store: Store::load(&settings::default_path()), store_path: settings::default_path(), prefs_dirty: false, printer_icc: None, plan: None,
+            size: Size::Full, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], profile: None, store: Store::load(&settings::default_path()), store_path: settings::default_path(), prefs_dirty: false, user_picked: false, calib_open: false, calib_edit: [0.0; 4], calib_bleed: settings::Calibration::BLEED_MM, shot_calib: std::env::var_os("PRINTCRAFT_SHOT_CALIB").is_some(), printer_icc: None, plan: None,
             soft_proof: false, display_icc, tex: None, busy: None, status: String::new(),
             usb_seen: 0,
             usb_poll: std::time::Instant::now(),
@@ -177,8 +206,13 @@ impl App {
             None => "Opening".into(),
         });
         let (tx, ctx, dicc) = (self.tx.clone(), ctx.clone(), self.display_icc.clone());
+        let folder = self.store.last_folder.clone().map(PathBuf::from).filter(|d| d.is_dir());
         std::thread::spawn(move || {
-            let path = match path.or_else(|| rfd::FileDialog::new().add_filter("Images", &["png", "tif", "tiff", "jpg", "jpeg"]).pick_file()) {
+            let dialog = || {
+                let d = rfd::FileDialog::new().add_filter("Images", &["png", "tif", "tiff", "jpg", "jpeg"]);
+                folder.clone().map_or(d.clone(), |f| d.set_directory(f)).pick_file()
+            };
+            let path = match path.or_else(dialog) {
                 Some(p) => p,
                 None => {
                     let _ = tx.send(Msg::Loaded(Err(String::new())));
@@ -259,18 +293,33 @@ impl App {
         self.usb_seen = n;
     }
 
-    fn select_printer(&mut self, ctx: &egui::Context, i: usize) {
+    /// `by_hand`: the owner chose it, so it becomes the printer to restore next time; an automatic choice never does.
+    fn select_printer(&mut self, ctx: &egui::Context, i: usize, by_hand: bool) {
         self.sel = Some(i);
         self.caps = None;
         self.media_idx = 0;
+        self.calib_open = false;
         let p = self.printers[i].clone();
-        self.store.last_printer = Some(self.key_of(&p));
-        self.prefs_dirty = true;
+        if by_hand {
+            self.user_picked = true;
+            self.store.last_printer = Some(self.key_of(&p));
+            self.store.last_printer_name = Some(p.name.clone());
+            self.prefs_dirty = true;
+        }
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Caps(p.uri.clone(), cups::get_caps(&p.uri)));
             ctx.request_repaint();
         });
+    }
+
+    /// The measured card for the current printer and paper, if it was calibrated (canvas queues only).
+    fn cal(&self) -> Option<settings::Calibration> {
+        let m = self.media()?;
+        m.canvas_pt?;
+        let p = self.printers.get(self.sel?)?;
+        let paper = format!("{}x{}", m.w, m.h);
+        [self.key_of(p), settings::printer_key(None, &p.name)].iter().find_map(|k| self.store.printers.get(k)?.calibration.get(&paper)).cloned()
     }
 
     fn key_of(&self, p: &Printer) -> String {
@@ -382,19 +431,14 @@ impl App {
                     self.searching = false;
                     let usb = discover::usb_ipp_devices(&discover::default_sysfs());
                     self.usb_hint = discover::banner(&usb, &self.printers, discover::ipp_usb_installed(), discover::gutenprint_installed());
-                    match keep.and_then(|u| self.printers.iter().position(|p| p.uri == u)) {
-                        Some(i) => self.sel = Some(i),
-                        None if !self.printers.is_empty() && self.sel.is_none() => {
-                            let want = std::env::var("PRINTCRAFT_PRINTER").unwrap_or_default().to_lowercase();
-                            let last = self.store.last_printer.clone();
-                            let by_last = last.and_then(|l| self.printers.iter().position(|p| self.key_of(p) == l));
-                            match self.printers.iter().position(|p| !want.is_empty() && p.name.to_lowercase().contains(&want)) {
-                                Some(i) => self.select_printer(ctx, i),
-                                None if want.is_empty() => self.select_printer(ctx, by_last.unwrap_or(0)),
-                                None => {}
-                            }
+                    self.sel = keep.and_then(|u| self.printers.iter().position(|p| p.uri == u));
+                    let want = std::env::var("PRINTCRAFT_PRINTER").unwrap_or_default().to_lowercase();
+                    if self.sel.is_none() && !want.is_empty() {
+                        if let Some(i) = self.printers.iter().position(|p| p.name.to_lowercase().contains(&want)) {
+                            self.select_printer(ctx, i, false);
                         }
-                        None => {}
+                    } else if want.is_empty() && let Some(i) = auto_choice(&self.printers, self.sel, self.user_picked, &self.store) {
+                        self.select_printer(ctx, i, false);
                     }
                 }
                 Msg::Caps(uri, r) => {
@@ -407,6 +451,10 @@ impl App {
                     self.busy = None;
                     match r {
                         Ok((i, p, d, path)) => {
+                            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                                self.store.last_folder = Some(dir.to_string_lossy().into_owned());
+                                self.prefs_dirty = true;
+                            }
                             self.img = Some(i);
                             self.proxy = Some(p);
                             self.path = Some(path);
@@ -510,9 +558,10 @@ impl App {
     fn papers(&self) -> Option<Vec<sheet::Paper>> {
         let m = self.media()?;
         let mm = |v: i32| v as f64 / 100.0;
+        let cal = self.cal();
         let one = |land: bool| -> sheet::Paper {
             if m.canvas_pt.is_some() {
-                return canvas::paper(m, land);
+                return canvas::paper(m, land, cal.as_ref());
             }
             let sheet = if land { (mm(m.h), mm(m.w)) } else { (mm(m.w), mm(m.h)) };
             let mg = if m.borderless { Margins::default() } else { layout::page_margins(Margins { l: mm(m.margins[0]), r: mm(m.margins[1]), t: mm(m.margins[2]), b: mm(m.margins[3]) }, land) };
@@ -528,7 +577,7 @@ impl App {
         let papers = self.papers()?;
         let img = self.dims().unwrap_or((2, 3));
         let p = papers[sheet::pick_paper(&papers, self.size, img)];
-        Some(sheet::Input { sheet: p.0, margins: p.1, border: self.border, size: self.size, img, count: self.per_sheet, marks: self.marks, bleed: if self.media()?.canvas_pt.is_some() { canvas::BLEED_MM } else { 0.0 } })
+        Some(sheet::Input { sheet: p.0, margins: p.1, border: self.border, size: self.size, img, count: self.per_sheet, marks: self.marks, bleed: if self.media()?.canvas_pt.is_some() { canvas::bleed_mm(self.cal().as_ref()) } else { 0.0 } })
     }
 
     fn plan_sheet(&self) -> Option<sheet::Sheet> {
@@ -647,13 +696,129 @@ impl App {
             }
         });
         if let Some(i) = pick {
-            self.select_printer(ctx, i);
+            self.select_printer(ctx, i, true);
         }
+        let canvas = self.media().is_some_and(|m| m.canvas_pt.is_some());
+        let cal = self.cal();
+        ui.horizontal(|ui| {
+            let b = ui.add_enabled(canvas && self.busy.is_none(), egui::Button::new("Calibrate…").small()).on_hover_text("Measure where the card sits in this printer, so photos land exactly on the perforations.").on_disabled_hover_text("Only for printers set up through Gutenprint (such as the Canon SELPHY), where the card sits inside a larger page.");
+            if b.clicked() {
+                self.open_calibration();
+            }
+            let t = match (&cal, canvas) {
+                (Some(c), _) => format!("Calibrated {}", c.date),
+                (None, true) => "Not calibrated".into(),
+                _ => String::new(),
+            };
+            ui.add(egui::Label::new(RichText::new(t).weak().small()).truncate());
+        });
         if let Some(h) = &self.usb_hint {
             ui.label(RichText::new(h).small().color(Color32::from_rgb(230, 180, 80)));
         }
         if let Some(Err(e)) = &self.caps {
             ui.colored_label(Color32::from_rgb(230, 110, 100), format!("Could not read printer: {e}"));
+        }
+    }
+
+    fn open_calibration(&mut self) {
+        let c = self.cal();
+        self.calib_edit = c.as_ref().map(|c| c.readings()).unwrap_or([0.0; 4]);
+        self.calib_bleed = c.map(|c| c.bleed).unwrap_or(settings::Calibration::BLEED_MM);
+        self.calib_open = true;
+    }
+
+    /// The calibration sheet goes out through the same job code as Print.
+    fn print_calibration_sheet(&mut self, ctx: &egui::Context) {
+        let (Some(pr), Some(caps), Some(media)) = (self.sel.and_then(|i| self.printers.get(i)).cloned(), self.caps_ref().cloned(), self.media().cloned()) else { return };
+        let (Some(format), Some(paper)) = (cups::pick_format(&caps), canvas::CanvasPaper::from_media(&media)) else {
+            self.status = "This printer accepts none of PWG raster, URF or JPEG.".into();
+            return;
+        };
+        let dpi = self.dpi() as u32;
+        self.busy = Some("Preparing the calibration sheet…".into());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let (rgb, w, h) = chart::canvas_page(dpi, &pr.name, &media.label, &paper);
+            let r = job::submit(&rgb, w, h, false, dpi, &pr.uri, &caps, &media, true, 1, format, "printcraft calibration sheet").map(|id| (id, started.elapsed().as_secs_f64()));
+            let _ = tx.send(Msg::Printed(r, pr.uri.clone()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn save_calibration(&mut self, ctx: &egui::Context, cal: Option<settings::Calibration>) {
+        let (Some(k), Some(m)) = (self.cur_key(), self.media().map(|m| format!("{}x{}", m.w, m.h))) else { return };
+        let e = self.store.printers.entry(k).or_default();
+        match cal {
+            Some(c) => e.calibration.insert(m, c),
+            None => e.calibration.remove(&m),
+        };
+        self.prefs_dirty = true;
+        self.refresh_color(ctx, true, false);
+    }
+
+    fn calibration_window(&mut self, ctx: &egui::Context) {
+        if !self.calib_open {
+            return;
+        }
+        let name = self.sel.and_then(|i| self.printers.get(i)).map(|p| p.name.clone()).unwrap_or_default();
+        let paper = self.media().map(|m| m.label.clone()).unwrap_or_default();
+        let (mut save, mut reset, mut cancel, mut print) = (false, false, false, false);
+        let calibrated = self.cal().is_some();
+        egui::Window::new("Calibrate").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([440.0, 0.0]).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(RichText::new(format!("{name}, {paper}")).strong());
+            ui.label(RichText::new("Do this once. Afterwards photos land exactly on the perforations of this paper.").weak().small());
+            ui.separator();
+            ui.label(RichText::new("1. Print the calibration sheet").strong());
+            if ui.add_enabled(self.busy.is_none(), egui::Button::new("Print calibration sheet")).clicked() {
+                print = true;
+            }
+            ui.label(RichText::new("2. Tear off the tabs. At each edge, read the number lying exactly at the paper edge and type it in. Hold the sheet the way it came out (tabs top and bottom).").weak().small());
+            let help = ["top edge", "right edge", "bottom edge", "left edge"];
+            for (i, letter) in ["A", "B", "C", "D"].iter().enumerate() {
+                let max = settings::Calibration::RANGE_MM[i];
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(*letter).strong().size(18.0));
+                    let r = ui.add(egui::DragValue::new(&mut self.calib_edit[i]).range(-max..=max).speed(0.05).fixed_decimals(1).suffix(" mm"));
+                    if r.changed() {
+                        self.calib_edit[i] = (self.calib_edit[i] * 2.0).round() / 2.0;
+                    }
+                    ui.label(RichText::new(format!("{}: + is cut into the card, - is paper beyond it", help[i])).weak().small());
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label("Edge bleed");
+                ui.add(egui::DragValue::new(&mut self.calib_bleed).range(0.0..=3.0).speed(0.05).fixed_decimals(1).suffix(" mm"));
+                ui.label(RichText::new("how far the photo runs past the card edge (0.5 when calibrated, 1.5 when not)").weak().small());
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("Save").strong()).fill(self.accent)).clicked() {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                if ui.add_enabled(calibrated, egui::Button::new("Reset calibration")).clicked() {
+                    reset = true;
+                }
+            });
+        });
+        if print {
+            self.print_calibration_sheet(ctx);
+        }
+        if save {
+            let c = settings::Calibration::new(self.calib_edit, self.calib_bleed, settings::today());
+            self.save_calibration(ctx, Some(c));
+            self.calib_open = false;
+        }
+        if reset {
+            self.save_calibration(ctx, None);
+            self.calib_open = false;
+        }
+        if cancel {
+            self.calib_open = false;
         }
     }
 
@@ -983,6 +1148,12 @@ impl eframe::App for App {
             self.remember();
             let _ = self.store.save(&self.store_path);
         }
+        if self.shot_calib && self.caps_ref().is_some() && self.media().is_some_and(|m| m.canvas_pt.is_some()) {
+            self.shot_calib = false; // developer aid: show the calibration panel in the screenshot
+            self.calib_edit = [1.0, -0.5, 0.5, 0.0];
+            self.calib_open = true;
+        }
+        self.calibration_window(&ctx);
         egui::Panel::right("sidebar").exact_size(SIDEBAR).resizable(false).show(ui, |ui| self.sidebar(ui));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(ui.visuals().extreme_bg_color)).show(ui, |ui| self.canvas(ui));
     }
@@ -991,6 +1162,46 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pr(name: &str, uuid: Option<&str>) -> Printer {
+        Printer { name: name.into(), uri: format!("ipp://x/{name}"), uuid: uuid.map(String::from), ..Default::default() }
+    }
+
+    #[test]
+    fn the_last_printer_is_restored_even_when_it_shows_up_in_a_later_list() {
+        let mut store = Store::default();
+        // the owner picks the Selphy by hand: its key and name are remembered
+        let selphy = pr("Canon_SELPHY_CP1500", Some("urn:uuid:AAAA-1"));
+        store.last_printer = Some(settings::printer_key(selphy.uuid.as_deref(), &selphy.name));
+        store.last_printer_name = Some(selphy.name.clone());
+        // restart: the first list has only the other queue (mDNS is slower), so it is chosen for now ...
+        let first = vec![pr("Brother", None)];
+        assert_eq!(auto_choice(&first, None, false, &store), Some(0));
+        // ... and when the full list arrives the remembered printer replaces it
+        let later = vec![pr("Brother", None), selphy.clone()];
+        assert_eq!(auto_choice(&later, Some(0), false, &store), Some(1));
+        // already on it: nothing to do; picked by hand: never overridden
+        assert_eq!(auto_choice(&later, Some(1), false, &store), None);
+        assert_eq!(auto_choice(&later, Some(0), true, &store), None);
+        // the first list may name it without a uuid: the name still finds it
+        let no_uuid = vec![pr("Brother", None), pr("Canon_SELPHY_CP1500", None)];
+        assert_eq!(auto_choice(&no_uuid, None, false, &store), Some(1));
+        // nothing remembered: the first printer; no printers: nothing
+        assert_eq!(auto_choice(&later, None, false, &Store::default()), Some(0));
+        assert_eq!(auto_choice(&[], None, false, &store), None);
+    }
+
+    #[test]
+    fn restored_choice_survives_a_trip_through_the_settings_file() {
+        let selphy = pr("Canon_SELPHY_CP1500", Some("urn:uuid:AAAA-1"));
+        let s = Store { last_printer: Some(settings::printer_key(selphy.uuid.as_deref(), &selphy.name)), last_printer_name: Some(selphy.name.clone()), last_folder: Some("/photos".into()), ..Default::default() };
+        let path = std::env::temp_dir().join(format!("pc-last-{}/printers.toml", std::process::id()));
+        s.save(&path).unwrap();
+        let back = Store::load(&path);
+        assert_eq!(auto_choice(&[pr("Brother", None), selphy], Some(0), false, &back), Some(1));
+        assert_eq!(back.last_folder.as_deref(), Some("/photos"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 
     #[test]
     fn profiles_match_by_queue_name_or_make_and_model() {
