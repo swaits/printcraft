@@ -648,7 +648,7 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let foot = egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 16, bottom: 12 });
+        let foot = egui::Frame::new().inner_margin(egui::Margin { left: 0, right: (style::BAR_GUTTER - style::BAR_EDGE) as i8, top: 16, bottom: 12 });
         egui::Panel::bottom("printbar").frame(foot).show_separator_line(false).show(ui, |ui| {
             let top = ui.max_rect().top() - 16.0;
             ui.painter().hline(ui.max_rect().x_range(), top + 0.5, Stroke::new(1.0, style::LINE));
@@ -687,7 +687,21 @@ impl App {
                 }
             }
         });
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // The scrollbar gets its own gutter (solid, not floating), always reserved so nothing shifts
+        // when it appears: controls end PAD (the left padding) before the bar, the bar sits BAR_EDGE
+        // from the panel edge, and the footer is inset by the same gutter so right edges line up.
+        let sc = &mut ui.spacing_mut().scroll;
+        *sc = egui::style::ScrollStyle::solid();
+        sc.bar_inner_margin = style::PAD;
+        // The solid bar takes its colors from the visuals: a quiet grey handle on a slightly lighter track.
+        let controls = ui.visuals().clone();
+        let v = ui.visuals_mut();
+        v.extreme_bg_color = style::LINE;
+        v.widgets.inactive.bg_fill = style::BOX_LINE;
+        v.widgets.hovered.bg_fill = style::KNOB_OFF;
+        v.widgets.active.bg_fill = style::KNOB_OFF;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).show(ui, |ui| {
+            *ui.visuals_mut() = controls;
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = style::GAP;
             ui.add_space(20.0);
@@ -976,7 +990,7 @@ impl App {
         let (txt, col) = match ppi {
             Some(p) if p < LOW_PPI => (format!("{p:.0} ppi at this size: low, the print may look soft"), style::WARN),
             Some(p) => (format!("{p:.0} ppi at this size"), style::LABEL),
-            None => ("Resolution: open a photo and pick a printer".into(), style::LABEL),
+            None => ("Resolution: needs photo + printer".into(), style::LABEL),
         };
         ui.add_space(-8.0);
         style::note(ui, &txt, col, 16.0, false);
@@ -1253,7 +1267,7 @@ impl eframe::App for App {
             self.calib_open = true;
         }
         self.calibration_window(&ctx);
-        let side = egui::Frame::new().fill(style::SIDE).inner_margin(egui::Margin::symmetric(style::PAD as i8, 0)).stroke(Stroke::new(1.0, style::EDGE));
+        let side = egui::Frame::new().fill(style::SIDE).inner_margin(egui::Margin { left: style::PAD as i8, right: style::BAR_EDGE as i8, top: 0, bottom: 0 }).stroke(Stroke::new(1.0, style::EDGE));
         egui::Panel::right("sidebar").exact_size(style::SIDEBAR).resizable(false).show_separator_line(false).frame(side).show(ui, |ui| self.sidebar(ui));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(style::PREVIEW)).show(ui, |ui| self.canvas(ui));
     }
