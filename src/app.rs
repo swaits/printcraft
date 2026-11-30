@@ -407,8 +407,8 @@ impl App {
     fn section_page(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         ui.separator();
         ui.label(RichText::new("Page").strong());
-        let names: Vec<(String, bool)> = self.caps_ref().map(|c| c.media.iter().map(|m| (format!("{:.0} × {:.0} mm", m.w as f64 / 100.0, m.h as f64 / 100.0), m.borderless)).collect()).unwrap_or_default();
-        let cur = names.get(self.media_idx).map(|n| format!("{}  ({})", n.0, self.media().map(|m| m.name.as_str()).unwrap_or(""))).unwrap_or_else(|| "–".into());
+        let names: Vec<(String, bool)> = self.caps_ref().map(|c| c.media.iter().map(|m| (cups::paper_label(&m.name, m.w, m.h), m.borderless)).collect()).unwrap_or_default();
+        let cur = names.get(self.media_idx).map(|n| n.0.clone()).unwrap_or_else(|| "–".into());
         egui::ComboBox::from_id_salt("media").width(SIDEBAR - 24.0).selected_text(cur).show_ui(ui, |ui| {
             for (i, (n, _)) in names.iter().enumerate() {
                 ui.selectable_value(&mut self.media_idx, i, n);
@@ -425,7 +425,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Copies");
             ui.add(egui::DragValue::new(&mut self.copies).range(1..=99));
-            ui.add_enabled_ui(self.fit == Fit::Fill, |ui| {
+            ui.add_enabled_ui(self.fit != Fit::Fit, |ui| {
                 ui.label("Zoom");
                 ui.add(egui::Slider::new(&mut self.crop.zoom, 1.0..=8.0).logarithmic(true).show_value(false));
                 if ui.button("Reset").clicked() {
@@ -478,6 +478,9 @@ impl App {
         fixed(ui, 18.0, egui::Label::new(RichText::new(src).weak()).truncate());
         fixed(ui, 56.0, egui::Label::new(status).wrap());
         let has = self.printer_icc.is_some();
+        if self.caps_ref().and_then(cups::pick_format) == Some("image/jpeg") {
+            ui.label(RichText::new("This printer only accepts JPEG; sending quality 98.").small().weak());
+        }
         ui.add_enabled(has, egui::Checkbox::new(&mut self.soft_proof, "Soft proof (preview through printer profile)"));
     }
 
@@ -507,7 +510,7 @@ impl App {
         let (dx, dy, dw, dh) = lay.dest;
         let frame = to_screen(dx, dy, dw, dh);
         p.rect_stroke(frame, 0.0, Stroke::new(2.0, self.accent), StrokeKind::Inside);
-        if self.fit == Fit::Fill && resp.dragged() {
+        if self.fit != Fit::Fit && resp.dragged() {
             for k in 1..3 {
                 let f = k as f32 / 3.0;
                 let c = Color32::from_white_alpha(70);
@@ -515,7 +518,7 @@ impl App {
                 p.line_segment([egui::pos2(frame.left(), frame.top() + frame.height() * f), egui::pos2(frame.right(), frame.top() + frame.height() * f)], Stroke::new(1.0, c));
             }
         }
-        if self.fit == Fit::Fill {
+        if self.fit != Fit::Fit {
             let img = self.img.as_ref().map(|i| (i.w as f64, i.h as f64)).unwrap_or((1.0, 1.0));
             let k = lay.src.w / dw as f64 / s as f64; // source px per screen px
             if resp.dragged() {

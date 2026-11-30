@@ -352,3 +352,84 @@ fn end_to_end_print_to_ippeveprinter() {
     assert!(px == expect, "received pixels differ from the pipeline output");
     eprintln!("E2E received {rw}x{rh}, {} bytes, pixels identical to the pipeline output", got.len());
 }
+
+// ------------------------------------------------------------ EXIF orientation
+
+/// Minimal big-endian TIFF structure holding only Orientation.
+fn exif_tiff(o: u16) -> Vec<u8> {
+    let mut t = b"MM\0*\0\0\0\x08\0\x01".to_vec();
+    t.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1]);
+    t.extend_from_slice(&o.to_be_bytes());
+    t.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    t
+}
+
+/// 3x2 image whose red channel is 0..5 in raster order.
+fn tagged_px() -> Vec<u16> {
+    (0..6u16).flat_map(|i| [i * 10000, 0, 0]).collect()
+}
+
+fn reds(img: &Image) -> Vec<u16> {
+    img.rgb.chunks(3).map(|c| c[0] / 10000).collect()
+}
+
+#[test]
+fn exif_orientation_applied_to_png_jpeg_and_tiff() {
+    // PNG eXIf: all eight values give the expected layout.
+    let expect: [(u16, usize, usize, [u16; 6]); 8] = [
+        (1, 3, 2, [0, 1, 2, 3, 4, 5]),
+        (2, 3, 2, [2, 1, 0, 5, 4, 3]),
+        (3, 3, 2, [5, 4, 3, 2, 1, 0]),
+        (4, 3, 2, [3, 4, 5, 0, 1, 2]),
+        (5, 2, 3, [0, 3, 1, 4, 2, 5]),
+        (6, 2, 3, [3, 0, 4, 1, 5, 2]),
+        (7, 2, 3, [5, 2, 4, 1, 3, 0]),
+        (8, 2, 3, [2, 5, 1, 4, 0, 3]),
+    ];
+    let base = png_bytes(&tagged_px(), 3, 2, None);
+    for (o, w, h, want) in expect {
+        let img = imgio::decode(&with_chunk(&base, b"eXIf", &exif_tiff(o))).unwrap();
+        assert_eq!((img.w, img.h, reds(&img)), (w, h, want.to_vec()), "PNG orientation {o}");
+    }
+    assert_eq!(reds(&imgio::decode(&base).unwrap()), vec![0, 1, 2, 3, 4, 5], "untagged stays as is");
+
+    // JPEG APP1 (lossy, so only the shape is checked).
+    let px: Vec<u8> = tagged_px().iter().map(|v| (v >> 8) as u8).collect();
+    let jpg = crate::raster::jpeg(&px, 3, 2).unwrap();
+    let mut seg = b"Exif\0\0".to_vec();
+    seg.extend(exif_tiff(6));
+    let mut tagged = jpg[..2].to_vec();
+    tagged.extend_from_slice(&[0xFF, 0xE1]);
+    tagged.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
+    tagged.extend(seg);
+    tagged.extend_from_slice(&jpg[2..]);
+    let j = imgio::decode(&tagged).unwrap();
+    assert_eq!((j.w, j.h), (2, 3), "JPEG orientation 6 turns 3x2 into 2x3");
+    assert_eq!((imgio::decode(&jpg).unwrap().w, 3), (3, 3));
+
+    // TIFF IFD0 tag.
+    use tiff::encoder::{colortype, TiffEncoder};
+    let mut cur = Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new(&mut cur).unwrap();
+    let mut im = enc.new_image::<colortype::RGB16>(3, 2).unwrap();
+    im.encoder().write_tag(tiff::tags::Tag::Orientation, 6u16).unwrap();
+    im.write_data(&tagged_px()).unwrap();
+    let t = imgio::decode(&cur.into_inner()).unwrap();
+    assert_eq!((t.w, t.h, reds(&t)), (2, 3, vec![3, 0, 4, 1, 5, 2]));
+}
+
+#[test]
+fn paper_labels_are_plain_words() {
+    let l = |n: &str, w: i32, h: i32| cups::paper_label(n, w, h);
+    assert_eq!(l("na_index-4x6_4x6in", 10160, 15240), "4 × 6 in");
+    assert_eq!(l("na_5x7_5x7in", 12700, 17780), "5 × 7 in");
+    assert_eq!(l("na_letter_8.5x11in", 21590, 27940), "Letter");
+    assert_eq!(l("iso_a4_210x297mm", 21000, 29700), "A4");
+    assert_eq!(l("iso_a6_105x148mm", 10500, 14800), "A6");
+    assert_eq!(l("oe_photo-l_3.5x5in", 8890, 12700), "3.5 × 5 in (L)");
+    assert_eq!(l("oe_l_89x127mm", 8900, 12700), "3.5 × 5 in (L)");
+    assert_eq!(l("jpn_hagaki_100x148mm", 10000, 14800), "Hagaki 100 × 148 mm");
+    assert_eq!(l("na_foo_4.25x7.5in", 10795, 19050), "4.25 × 7.5 in");
+    assert_eq!(l("iso_b7_88x125mm", 8800, 12500), "88 × 125 mm");
+    assert_eq!(l("custom_10160x15240", 10160, 15240), "102 × 152 mm");
+}

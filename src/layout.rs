@@ -84,12 +84,13 @@ pub fn layout(p: &Params) -> Layout {
     let full = Rect { x: 0.0, y: 0.0, w: iw, h: ih };
     let (dest, src) = match p.fit {
         Fit::Fill => (printable, crop_rect(iw, ih, printable.2 as f64 / printable.3 as f64, p.crop)),
-        Fit::Fit | Fit::Border => {
-            let mut area = printable;
-            if p.fit == Fit::Border {
-                let b = mm_to_px(BORDER_MM, p.dpi).min(area.2 / 4).min(area.3 / 4);
-                area = (area.0 + b, area.1 + b, area.2 - 2 * b, area.3 - 2 * b);
-            }
+        Fit::Border => {
+            let b = mm_to_px(BORDER_MM, p.dpi).min(printable.2 / 4).min(printable.3 / 4);
+            let area = (printable.0 + b, printable.1 + b, printable.2 - 2 * b, printable.3 - 2 * b);
+            (area, crop_rect(iw, ih, area.2 as f64 / area.3 as f64, p.crop))
+        }
+        Fit::Fit => {
+            let area = printable;
             let s = (area.2 as f64 / iw).min(area.3 as f64 / ih);
             let (w, h) = (((iw * s).round() as usize).clamp(1, area.2), ((ih * s).round() as usize).clamp(1, area.3));
             ((area.0 + (area.2 - w) / 2, area.1 + (area.3 - h) / 2, w, h), full)
@@ -158,11 +159,24 @@ mod tests {
     }
 
     #[test]
-    fn border_insets() {
-        let l = layout(&params(Fit::Border, false, (2000, 3000)));
+    fn border_crops_into_the_inset_area() {
+        let l = layout(&params(Fit::Border, false, (3000, 2000)));
         let b = mm_to_px(BORDER_MM, 300.0);
-        assert!(l.dest.0 >= b && l.dest.1 >= b && l.dest.0 + l.dest.2 <= 1200 - b && l.dest.1 + l.dest.3 <= 1800 - b);
-        assert_eq!(l.dest.0 * 2 + l.dest.2, 1200);
+        assert_eq!(l.dest, (b, b, 1200 - 2 * b, 1800 - 2 * b));
+        assert!((l.src.w / l.src.h - l.dest.2 as f64 / l.dest.3 as f64).abs() < 1e-9, "aspect locked");
+        assert_eq!(l.src.h, 2000.0, "photo is cropped, not letterboxed");
+        let mut p = params(Fit::Border, false, (3000, 2000));
+        p.crop = Crop { zoom: 2.0, cx: 0.0, cy: 0.0 };
+        let z = layout(&p);
+        assert_eq!((z.src.x, z.src.y), (0.0, 0.0));
+        assert!((z.src.h - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fit_ignores_crop_and_shows_whole_image() {
+        let mut p = params(Fit::Fit, false, (3000, 2000));
+        p.crop = Crop { zoom: 3.0, cx: 0.1, cy: 0.9 };
+        assert_eq!(layout(&p).src, Rect { x: 0.0, y: 0.0, w: 3000.0, h: 2000.0 });
     }
 
     #[test]

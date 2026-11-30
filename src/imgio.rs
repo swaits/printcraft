@@ -27,12 +27,126 @@ impl Image {
     }
 }
 
+impl Image {
+    fn flip_h(&self) -> Image {
+        let mut rgb = Vec::with_capacity(self.rgb.len());
+        for row in self.rgb.chunks_exact(self.w * 3) {
+            for px in row.chunks_exact(3).rev() {
+                rgb.extend_from_slice(px);
+            }
+        }
+        Image { w: self.w, h: self.h, rgb, icc: self.icc.clone() }
+    }
+
+    fn rotate_180(&self) -> Image {
+        let mut rgb = Vec::with_capacity(self.rgb.len());
+        for px in self.rgb.chunks_exact(3).rev() {
+            rgb.extend_from_slice(px);
+        }
+        Image { w: self.w, h: self.h, rgb, icc: self.icc.clone() }
+    }
+
+    fn transpose(&self) -> Image {
+        let (w, h) = (self.w, self.h);
+        let mut rgb = vec![0u16; self.rgb.len()];
+        for y in 0..h {
+            for x in 0..w {
+                let (s, d) = ((y * w + x) * 3, (x * h + y) * 3);
+                rgb[d..d + 3].copy_from_slice(&self.rgb[s..s + 3]);
+            }
+        }
+        Image { w: h, h: w, rgb, icc: self.icc.clone() }
+    }
+
+    /// Apply an EXIF Orientation value (1-8) so the result is upright.
+    pub fn oriented(self, o: u16) -> Image {
+        match o {
+            2 => self.flip_h(),
+            3 => self.rotate_180(),
+            4 => self.rotate_180().flip_h(),
+            5 => self.transpose(),
+            6 => self.rotate_cw(),
+            7 => self.transpose().rotate_180(),
+            8 => self.rotate_cw().rotate_180(),
+            _ => self,
+        }
+    }
+}
+
+/// EXIF Orientation (1-8, default 1) from a JPEG APP1, a PNG eXIf chunk, or a TIFF's own IFD0.
+pub fn exif_orientation(data: &[u8]) -> u16 {
+    let tiff = if data.starts_with(&[0xFF, 0xD8]) {
+        jpeg_exif(data)
+    } else if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        png_exif(data)
+    } else {
+        Some(data)
+    };
+    tiff.and_then(tiff_orientation).filter(|o| (1..=8).contains(o)).unwrap_or(1)
+}
+
+fn jpeg_exif(d: &[u8]) -> Option<&[u8]> {
+    let mut i = 2;
+    while i + 4 <= d.len() && d[i] == 0xFF {
+        let m = d[i + 1];
+        if m == 0xDA || m == 0xD9 {
+            break;
+        }
+        let len = u16::from_be_bytes([d[i + 2], d[i + 3]]) as usize;
+        let body = d.get(i + 4..i + 2 + len)?;
+        if m == 0xE1 && body.starts_with(b"Exif\0\0") {
+            return Some(&body[6..]);
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+fn png_exif(d: &[u8]) -> Option<&[u8]> {
+    let mut i = 8;
+    while i + 8 <= d.len() {
+        let len = u32::from_be_bytes(d[i..i + 4].try_into().ok()?) as usize;
+        let kind = &d[i + 4..i + 8];
+        if kind == b"eXIf" {
+            return d.get(i + 8..i + 8 + len);
+        }
+        if kind == b"IDAT" {
+            break;
+        }
+        i += 12 + len;
+    }
+    None
+}
+
+fn tiff_orientation(t: &[u8]) -> Option<u16> {
+    let le = match t.get(..4)? {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let u16_at = |o: usize| t.get(o..o + 2).map(|b| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
+    let u32_at = |o: usize| t.get(o..o + 4).map(|b| if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) });
+    let ifd = u32_at(4)? as usize;
+    for n in 0..u16_at(ifd)? as usize {
+        let e = ifd + 2 + n * 12;
+        if u16_at(e)? == 0x0112 {
+            return u16_at(e + 8);
+        }
+    }
+    None
+}
+
 pub fn load(path: &Path) -> Result<Image, String> {
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode(&data)
 }
 
 pub fn decode(data: &[u8]) -> Result<Image, String> {
+    let img = decode_raw(data)?;
+    Ok(img.oriented(exif_orientation(data)))
+}
+
+fn decode_raw(data: &[u8]) -> Result<Image, String> {
     if data.starts_with(&[0x89, b'P', b'N', b'G']) {
         decode_png(data)
     } else if data.starts_with(&[0xFF, 0xD8]) {

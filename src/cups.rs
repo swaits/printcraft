@@ -87,6 +87,39 @@ fn size_from_name(name: &str) -> Option<(i32, i32)> {
     Some(((a.parse::<f64>().ok()? * unit).round() as i32, (b.parse::<f64>().ok()? * unit).round() as i32))
 }
 
+/// Trim "4.0" to "4", keep "3.5".
+fn num(v: f64) -> String {
+    let t = format!("{v:.2}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Plain-words paper name from a PWG self-describing media name ("na_index-4x6_4x6in") and its size in 1/100 mm.
+/// Never returns the raw PWG code.
+pub fn paper_label(name: &str, w: i32, h: i32) -> String {
+    let mut parts = name.split('_');
+    let (class, mid) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let has_size = name.split('_').count() >= 3;
+    match (class, mid) {
+        ("na", "index-4x6") => return "4 × 6 in".into(),
+        ("na", "5x7") => return "5 × 7 in".into(),
+        ("na", "letter") => return "Letter".into(),
+        ("iso", "a4") => return "A4".into(),
+        ("iso", "a6") => return "A6".into(),
+        ("oe", "photo-l") => return "3.5 × 5 in (L)".into(),
+        ("jpn", "hagaki") => return "Hagaki 100 × 148 mm".into(),
+        _ => {}
+    }
+    if has_size && let Some((sw, sh)) = size_from_name(name) {
+        if (sw, sh) == (8900, 12700) {
+            return "3.5 × 5 in (L)".into();
+        }
+        let (a, b) = (sw.min(sh), sw.max(sh));
+        return if name.ends_with("in") { format!("{} × {} in", num(a as f64 / 2540.0), num(b as f64 / 2540.0)) } else { format!("{} × {} mm", num(a as f64 / 100.0), num(b as f64 / 100.0)) };
+    }
+    let (a, b) = (w.min(h), w.max(h));
+    format!("{} × {} mm", (a as f64 / 100.0).round(), (b as f64 / 100.0).round())
+}
+
 pub fn parse_caps(a: &IppAttributes) -> Caps {
     let mut c = Caps::default();
     let list = |n: &str| get(a, n).map(strs).unwrap_or_default();
