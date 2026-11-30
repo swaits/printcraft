@@ -188,15 +188,36 @@ pub fn canvas_page(dpi: u32, name: &str, p: &crate::canvas::CanvasPaper) -> (Vec
     (canvas_chart(w, h, dpi as f64, name, p.card_mm, p.offset_mm()), w, h)
 }
 
-/// `printcraft --print-chart QUEUE --format pwg|jpeg`: print the chart through the same job code as the Print button
-/// (same attributes), logging what is sent. A canvas queue (Gutenprint) gets the canvas chart on its 100 x 148 mm paper;
-/// any other printer gets the chart on a 100 x 148 mm borderless sheet.
-pub fn print_chart(uri: &str, short: &str) -> Result<(), String> {
-    let caps = crate::cups::get_caps(uri)?;
+/// A bare CUPS queue name or an ipp/http URI of a queue on this computer, as the URI the app uses for it.
+pub fn normalize_uri(arg: &str) -> String {
+    if !arg.contains("://") {
+        return format!("{}/printers/{arg}", crate::cups::CUPS_URI);
+    }
+    for pre in ["ipp://localhost:631/printers/", "ipp://127.0.0.1:631/printers/", "http://127.0.0.1:631/printers/", "ipps://localhost:631/printers/"] {
+        if let Some(n) = arg.strip_prefix(pre) {
+            return format!("{}/printers/{n}", crate::cups::CUPS_URI);
+        }
+    }
+    arg.to_string()
+}
+
+/// Everything a chart print sends.
+pub struct ChartJob {
+    pub caps: crate::cups::Caps,
+    pub media: crate::cups::Media,
+    pub rgb: Vec<u8>,
+    pub w: usize,
+    pub h: usize,
+    pub dpi: u32,
+    pub format: &'static str,
+}
+
+/// Chart for a printer's capabilities: a canvas queue (Gutenprint) gets the canvas chart on its 100 x 148 mm paper, any
+/// other printer the chart on a 100 x 148 mm borderless sheet.
+pub fn plan_chart(caps: crate::cups::Caps, short: &str) -> Result<ChartJob, String> {
     let format = crate::cups::format_of(short).filter(|f| caps.formats.iter().any(|x| x == f)).ok_or_else(|| format!("the printer does not list a {short} format"))?;
     let dpi = crate::cups::pick_dpi(&caps);
-    let canvas = caps.media.iter().find(|m| m.w == 10000 && m.h == 14800 && m.canvas_pt.is_some());
-    let (media, rgb, w, h) = match canvas {
+    let (media, rgb, w, h) = match caps.media.iter().find(|m| m.w == 10000 && m.h == 14800 && m.canvas_pt.is_some()) {
         Some(m) => {
             let (rgb, w, h) = canvas_page(dpi, short, &crate::canvas::CanvasPaper::from_media(m).ok_or("canvas paper")?);
             (m.clone(), rgb, w, h)
@@ -207,8 +228,29 @@ pub fn print_chart(uri: &str, short: &str) -> Result<(), String> {
             (media, rgb, w, h)
         }
     };
-    eprintln!("[chart] {w}x{h} px at {dpi} dpi, format {format}{}", if media.canvas_pt.is_some() { ", canvas chart" } else { "" });
-    let id = crate::job::submit(&rgb, w, h, false, dpi, uri, &caps, &media, true, 1, format, "printcraft ruler chart")?;
+    Ok(ChartJob { caps, media, rgb, w, h, dpi, format })
+}
+
+/// What `--dry-run` prints: the job attributes, the document format and the raster size. Nothing is sent.
+pub fn describe_job(uri: &str, j: &ChartJob) -> Result<String, String> {
+    let data = crate::job::make_document(&j.rgb, j.w, j.h, false, j.dpi, &j.media, j.format)?;
+    let job = crate::cups::Job { printer_uri: uri, caps: &j.caps, media: &j.media, borderless: true, copies: 1, dpi: j.dpi, format: j.format, data, name: "printcraft ruler chart" };
+    let attrs = crate::cups::job_attributes(&job)?;
+    Ok(format!("{}raster: {} x {} px at {} dpi{}\n{}", crate::cups::describe_request(&job, &attrs), j.w, j.h, j.dpi, if j.media.canvas_pt.is_some() { " (canvas chart)" } else { "" }, crate::raster::describe_document(j.format, &job.data)))
+}
+
+/// `printcraft --print-chart QUEUE|URI [--format pwg|jpeg] [--dry-run]`: print the chart through the same job code as
+/// the Print button (same attributes), logging what is sent; with `dry_run` only describe the job.
+pub fn print_chart(arg: &str, short: &str, dry_run: bool) -> Result<(), String> {
+    let uri = normalize_uri(arg);
+    let uri = uri.as_str();
+    let j = plan_chart(crate::cups::get_caps(uri)?, short)?;
+    if dry_run {
+        println!("{}", describe_job(uri, &j)?);
+        return Ok(());
+    }
+    eprintln!("[chart] {}x{} px at {} dpi, format {}{}", j.w, j.h, j.dpi, j.format, if j.media.canvas_pt.is_some() { ", canvas chart" } else { "" });
+    let id = crate::job::submit(&j.rgb, j.w, j.h, false, j.dpi, uri, &j.caps, &j.media, true, 1, j.format, "printcraft ruler chart")?;
     eprintln!("[chart] job {id} accepted");
     crate::job::follow(uri, id, |m| eprintln!("[chart] {m}"));
     Ok(())
@@ -308,5 +350,20 @@ mod tests {
         let tx = ruler_start(w, 0.25) + 3;
         assert_eq!(px(&rgb, w, tx, mm_px(12.0, 300.0)), 0);
         assert_eq!(px(&rgb, w, tx, h - 1), 0);
+    }
+
+    #[test]
+    fn print_chart_arguments_and_dry_run_plan() {
+        for a in ["Canon_SELPHY_CP1500", "ipp://localhost:631/printers/Canon_SELPHY_CP1500", "http://localhost:631/printers/Canon_SELPHY_CP1500", "ipp://127.0.0.1:631/printers/Canon_SELPHY_CP1500"] {
+            assert_eq!(normalize_uri(a), "http://localhost:631/printers/Canon_SELPHY_CP1500", "{a}");
+        }
+        assert_eq!(normalize_uri("http://127.0.0.1:60000/ipp/print"), "http://127.0.0.1:60000/ipp/print");
+        let ppd = String::from_utf8_lossy(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/canon_selphy_cp1500_gutenprint.ppd")).unwrap()).into_owned();
+        let j = plan_chart(crate::canvas::caps_from_ppd(&ppd).unwrap(), "pwg").unwrap();
+        assert_eq!((j.w, j.h, j.format), (1248, 1872, "image/pwg-raster"));
+        let d = describe_job(&normalize_uri("Canon_SELPHY_CP1500"), &j).unwrap();
+        for want in ["media = Postcard", "StpBorderless = True", "print-scaling = none", "document-format = image/pwg-raster", "raster: 1248 x 1872 px at 300 dpi (canvas chart)"] {
+            assert!(d.contains(want), "{want} in\n{d}");
+        }
     }
 }

@@ -15,7 +15,7 @@ fn canvas_paper(arg: Option<String>) -> Result<printcraft::canvas::CanvasPaper, 
     papers.iter().find(|p| p.card_mm == (100.0, 148.0)).or(papers.first()).cloned().ok_or_else(|| "that queue's PPD has no paper with a canvas larger than the paper".into())
 }
 
-/// `--ruler-chart OUT.png [NAME] [--canvas [QUEUE|FILE.ppd]]` and `--print-chart QUEUE --format pwg|jpeg`: command-line test charts; true when handled.
+/// `--ruler-chart OUT.png [NAME] [--canvas [QUEUE|FILE.ppd]]` and `--print-chart QUEUE|URI [--format pwg|jpeg] [--dry-run]`: command-line test charts; true when handled.
 fn chart_commands() -> bool {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let after = |f: &str| a.iter().position(|x| x == f).and_then(|i| a.get(i + 1)).cloned();
@@ -47,7 +47,7 @@ fn chart_commands() -> bool {
     }
     if let Some(uri) = after("--print-chart") {
         let fmt = after("--format").unwrap_or_else(|| "pwg".into());
-        if let Err(e) = printcraft::chart::print_chart(&uri, &fmt) {
+        if let Err(e) = printcraft::chart::print_chart(&uri, &fmt, a.iter().any(|x| x == "--dry-run")) {
             eprintln!("{e}");
             std::process::exit(1);
         }
