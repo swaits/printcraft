@@ -68,7 +68,7 @@ would receive and prints the job attributes; nothing is sent. The last printer a
    colors the printer cannot show, then perceptual. A pixel counts when the printer profile reproduces it more than
    6 CIEDE2000 away from the original, after the original has had the same black point compensation (so shadows that
    are merely darker than the printer's black do not count). The sidebar says so in plain words (for example "All colors fit this printer."); hovering that line shows the exact intent and percentage, and `--dry-run-print` prints the intent.
-   Without a profile: converted to sRGB and labelled "Driver color (no printer profile)".
+   Without a profile: converted to sRGB and sent unchanged (the driver passes it through), labelled "No profile for this printer: sending standard sRGB colors."
    When a vendor ships one profile per source color space for the same printer and paper (descriptions ending "@sRGB", "@Adobe RGB", "@Display P3"), they are added together, shown as one profile, and the member made for the photo's space is used (otherwise the smallest space containing the photo's gamut, else the one overlapping it most).
 4. Quantized to 8 bit only at the very end, with error-diffusion dithering, and sent as sRGB (what IPP Everywhere
    printers expect; a printer profile characterizes "RGB sent, what prints").

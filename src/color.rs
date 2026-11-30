@@ -282,7 +282,7 @@ pub const CLIP_DE: f64 = 6.0;
 /// Choose the rendering intent: relative colorimetric with black point compensation unless real colors clip.
 pub fn plan(proxy: &Proxy, printer: Option<&[u8]>) -> Plan {
     let Some(icc) = printer.filter(|d| is_rgb(d)) else {
-        return Plan { intent: Intent::RelativeColorimetric, driver_color: true, reason: "The printer driver handles color.".into(), detail: "Driver color (no printer profile)".into() };
+        return Plan { intent: Intent::RelativeColorimetric, driver_color: true, reason: "No profile for this printer: sending standard sRGB colors.".into(), detail: "No printer profile: sRGB values sent unchanged; the driver passes them through".into() };
     };
     let share = clipped_share(proxy, icc).unwrap_or(0.0);
     let pct = share * 100.0;
