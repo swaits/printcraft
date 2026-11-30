@@ -223,7 +223,7 @@ mod tests {
         let px = |c: Option<&Calibration>, land: bool| {
             let (sheet, margins) = paper(&m, land, c);
             let i = crate::sheet::Input { sheet, margins, border: crate::sheet::Border::None, size: Size::Full, img: (2000, 3000), count: None, marks: None, bleed: 0.0 };
-            to_px(&plan(&i), 300.0, (2000, 3000), Crop::default()).frames[0]
+            to_px(&plan(&i), 300.0, (2000, 3000), Crop::default(), false).frames[0]
         };
         let (b, a) = (px(None, false), px(Some(&cal([1.0, 0.0, 0.0, 0.0])), false));
         assert_eq!(b, (33, 62, 1181, 1748));
@@ -283,7 +283,7 @@ mod tests {
         use crate::layout::Crop;
         use crate::sheet::{plan, to_px, Size};
         let s = plan(&selphy_input(Size::Full, (2000, 3000), BLEED_MM));
-        let px = to_px(&s, 300.0, (2000, 3000), Crop::default());
+        let px = to_px(&s, 300.0, (2000, 3000), Crop::default(), false);
         assert_eq!(px.layout.page_px, (1248, 1872), "render at canvas pixels");
         // the card: 100 x 148 mm = 1181 x 1748 px, centred (33 px left, 34 right; 62 top, 62 bottom)
         assert_eq!(px.frames[0], (33, 62, 1181, 1748));
@@ -298,7 +298,7 @@ mod tests {
         assert!(px.bleed);
         // the same card, without bleed, is exactly the print
         let s0 = plan(&selphy_input(Size::Full, (2000, 3000), 0.0));
-        let p0 = to_px(&s0, 300.0, (2000, 3000), Crop::default());
+        let p0 = to_px(&s0, 300.0, (2000, 3000), Crop::default(), false);
         assert_eq!((p0.cells[0], p0.trim.len(), p0.bleed), (p0.frames[0], 0, false));
         // the exact cell is the card, in mm
         let c = s.cells[0];
@@ -313,7 +313,7 @@ mod tests {
         use crate::layout::Crop;
         use crate::sheet::{plan, to_px, Size};
         let s = plan(&selphy_input(Size::Full, (3000, 2000), BLEED_MM));
-        let px = to_px(&s, 300.0, (3000, 2000), Crop::default());
+        let px = to_px(&s, 300.0, (3000, 2000), Crop::default(), false);
         assert_eq!(px.layout.page_px, (1872, 1248));
         assert_eq!(px.frames[0], (62, 33, 1748, 1181));
     }

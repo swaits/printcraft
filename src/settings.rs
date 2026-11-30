@@ -9,6 +9,8 @@ pub struct PrinterPrefs {
     /// Paper, as "<w>x<h>" in 1/100 mm.
     pub paper: Option<String>,
     pub size: Option<String>,
+    /// "whole" shows the whole photo with white space; anything else (or none) crops to fill.
+    pub fit: Option<String>,
     pub per_sheet: Option<usize>,
     pub border: Option<String>,
     pub marks: Option<bool>,
@@ -109,7 +111,7 @@ mod tests {
     #[test]
     fn settings_round_trip() {
         let mut s = Store { last_printer: Some("743d2710-2b6c-4fbe-8a04-5003cff637ba".into()), last_printer_name: Some("Canon_SELPHY_CP1500".into()), last_folder: Some("/home/x/Pictures/Trip 1".into()), ..Default::default() };
-        let mut p = PrinterPrefs { paper: Some("10000x14800".into()), size: Some("2.5x3.5".into()), per_sheet: Some(2), border: Some("thin".into()), marks: Some(false), ..Default::default() };
+        let mut p = PrinterPrefs { paper: Some("10000x14800".into()), size: Some("2.5x3.5".into()), fit: Some("whole".into()), per_sheet: Some(2), border: Some("thin".into()), marks: Some(false), ..Default::default() };
         p.profiles.insert("10000x14800|glossy".into(), "selphy.icc".into());
         p.profiles.insert("21000x29700".into(), String::new());
         p.calibration.insert("10000x14800".into(), Calibration::new([1.0, -0.5, 0.5, 9.0], 0.5, "2026-11-30".into()));

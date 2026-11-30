@@ -14,14 +14,18 @@ and print it with careful color management. No printer driver packages are neede
 - Borderless is used whenever the printer offers it. Printers that cannot print to the edge show their unprintable edge in grey.
   A thin strip (`BORDERLESS_TRIM_MM`, 2 mm) just inside each borderless edge is dimmed: printers enlarge a borderless page a
   little, so that part is printed past the paper and trimmed off. Cut marks stay out of it.
-- Print size: Original shape, Full page, Square, and the standard sizes (2.5 × 3.5 wallet, 2 × 3, 3.5 × 5, 4 × 6, 5 × 7, 8 × 10,
-  8.5 × 11) that fit the paper. When a size fits more than once the same photo is repeated on the sheet ("2 per sheet"; the
+- Print size: every entry is a real size in inches. "4 × 6 in · whole sheet" when the paper is itself a standard photo size,
+  "<W × H> in · photo's own shape" (the largest uncropped print at the photo's shape), "<W × H> in · square", then the standard sizes that
+  fit (2.5 × 3.5 wallet, 3.5 × 5, 4 × 6, 5 × 7, 8 × 10, 8 × 12, 11 × 14). Nothing is remembered yet for a printer: the largest standard size
+  that fits the paper (the whole sheet when the paper is a standard size; 8 × 10 on Letter and A4). When a size fits more than once the same photo is repeated on the sheet ("2 per sheet"; the
   count can be lowered). Sizes print at exactly their nominal size and are never shrunk; N per sheet is how many whole prints fit (3 × 2 in twice on a 100 × 148 mm sheet).
   A fixed size takes the photo's orientation (landscape photo: 3 × 2 in cells; portrait: 2 × 3 in; square: as listed), the sheet is turned
   whichever way holds more prints, and a size with no whole print that way is not offered. Rotating the photo turns the cells with it.
-  Fixed sizes always crop to fill: drag to pan, scroll or the slider to zoom; every print on the sheet is framed the same.
+  When the photo's shape differs from the print's by more than 2%, a line says so ("Your photo is wider than this print.") with two choices:
+  Crop to fill (the default: drag to pan, scroll or the slider to zoom; every print on the sheet is framed the same) and Show the whole
+  photo (the photo fits inside the print with white space). The choice is remembered per printer with the size.
   Copies is the number of sheets.
-- Border (None, Thin 3 mm, Wide 8 mm) applies to Original shape, Full page and Square; a fixed size leaves its own white space.
+- Border (None, Thin 3 mm, Wide 8 mm) applies to the whole sheet, the photo's own shape and square; a fixed size leaves its own white space.
 - Cut marks: short corner lines (3 mm, 0.25 mm wide) in the gaps outside each print's corners. On by default when there is more
   than one print and room for them (a gap of at least 3 mm); never on the outer 2 mm of the sheet; one toggle.
 - Remembers per printer (by its uuid) in `~/.config/printcraft/printers.toml`: paper, print size, per-sheet count, border, cut
