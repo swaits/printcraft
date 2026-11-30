@@ -5,7 +5,7 @@ use crate::layout::{Layout, Rect};
 use rayon::prelude::*;
 use lcms2::{CIExyY, CIExyYTRIPLE, Flags, Intent, PixelFormat, Profile, ThreadContext, ToneCurve, Transform};
 
-/// Share of out-of-gamut pixels above which perceptual replaces relative colorimetric.
+/// Share of clipped pixels above which perceptual replaces relative colorimetric.
 pub const OOG_THRESHOLD: f64 = 0.05;
 const PROXY_EDGE: usize = 1600;
 
@@ -14,8 +14,10 @@ type PrimXy = ((f64, f64), (f64, f64), (f64, f64));
 pub type Primaries = (PrimXy, (f64, f64));
 
 pub const REC709: Primaries = (((0.64, 0.33), (0.30, 0.60), (0.15, 0.06)), (0.3127, 0.3290));
+pub const ADOBE_RGB: Primaries = (((0.64, 0.33), (0.21, 0.71), (0.15, 0.06)), (0.3127, 0.3290));
+pub const BT2020: Primaries = (((0.708, 0.292), (0.170, 0.797), (0.131, 0.046)), (0.3127, 0.3290));
 pub const P3: Primaries = (((0.680, 0.320), (0.265, 0.690), (0.150, 0.060)), (0.3127, 0.3290));
-const PROPHOTO: Primaries = (((0.7347, 0.2653), (0.1596, 0.8404), (0.0366, 0.0001)), (0.3457, 0.3585));
+pub const PROPHOTO: Primaries = (((0.7347, 0.2653), (0.1596, 0.8404), (0.0366, 0.0001)), (0.3457, 0.3585));
 
 #[derive(Clone, Copy)]
 pub enum Curve {
@@ -66,6 +68,14 @@ fn load_or_srgb(ctx: &ThreadContext, icc: Option<&[u8]>) -> Prof {
     icc.filter(|d| is_rgb(d))
         .and_then(|d| Profile::new_icc_context(ctx, d).ok())
         .unwrap_or_else(|| Profile::new_srgb_context(ctx))
+}
+
+/// An RGB profile that parses and builds the source -> working-space transform (so loading can never fail later).
+pub fn usable_source(icc: &[u8]) -> bool {
+    let ctx = ThreadContext::new();
+    let Ok(p) = Profile::new_icc_context(&ctx, icc) else { return false };
+    p.color_space() == lcms2::ColorSpaceSignature::RgbData
+        && Transform::<[u16; 3], [f32; 3], ThreadContext>::new_flags_context(ctx.clone(), &p, PixelFormat::RGB_16, &working(&ctx), PixelFormat::RGB_FLT, Intent::RelativeColorimetric, Flags::default()).is_ok()
 }
 
 fn working(ctx: &ThreadContext) -> Prof {
@@ -262,51 +272,62 @@ impl Proxy {
     }
 }
 
-/// Choose the rendering intent from the out-of-gamut share of the image against the printer profile.
+/// A pixel counts as clipped when the printer cannot reproduce its color closer than this (CIEDE2000), after
+/// black point compensation has moved the whole tone range into the printer's.
+pub const CLIP_DE: f64 = 6.0;
+
+/// Choose the rendering intent: relative colorimetric with black point compensation unless real colors clip.
 pub fn plan(proxy: &Proxy, printer: Option<&[u8]>) -> Plan {
     let Some(icc) = printer.filter(|d| is_rgb(d)) else {
         return Plan { intent: Intent::RelativeColorimetric, driver_color: true, reason: "Driver color (no printer profile)".into() };
     };
-    let share = oog_share(proxy, icc).unwrap_or(0.0);
+    let share = clipped_share(proxy, icc).unwrap_or(0.0);
     let (intent, reason) = if share > OOG_THRESHOLD {
-        (Intent::Perceptual, format!("{:.1}% of pixels outside printer gamut (> {:.0}%): perceptual", share * 100.0, OOG_THRESHOLD * 100.0))
+        (Intent::Perceptual, format!("{:.1}% of the colors are beyond what this printer can show (> {:.0}%): perceptual", share * 100.0, OOG_THRESHOLD * 100.0))
     } else {
-        (Intent::RelativeColorimetric, format!("{:.1}% of pixels outside printer gamut: relative colorimetric + black point compensation", share * 100.0))
+        (Intent::RelativeColorimetric, format!("{:.1}% of the colors are beyond what this printer can show: relative colorimetric + black point compensation", share * 100.0))
     };
     Plan { intent, driver_color: false, reason }
 }
 
-/// lcms default out-of-gamut alarm code (0x7F00 on each channel).
-const ALARM: [u16; 3] = [0x7F00; 3];
-
-pub fn oog_share(proxy: &Proxy, printer_icc: &[u8]) -> Result<f64, String> {
-    // lcms evaluates gamut checks only on integer pipelines, so feed it 16-bit ProPhoto (gamma 1.8) pixels.
+/// Share of pixels the printer cannot reproduce. Each pixel is sent through the printer profile (relative
+/// colorimetric + black point compensation, as printed) and read back through the profile's own table; it counts as
+/// clipped when that differs by more than [`CLIP_DE`] (CIEDE2000) from the original after the original has been
+/// given the same black point compensation (a linear XYZ scale onto the printer's black). Merely dark pixels are
+/// therefore not counted; only colors outside what the inks can make are.
+pub fn clipped_share(proxy: &Proxy, printer_icc: &[u8]) -> Result<f64, String> {
+    use lcms2::{CIELabExt, CIEXYZ, CIEXYZExt};
+    const D50: CIEXYZ = CIEXYZ { X: 0.9642, Y: 1.0, Z: 0.8249 };
     let ctx = ThreadContext::new();
-    let enc = rgb_profile(&ctx, PROPHOTO, Curve::Gamma(1.8)).ok_or("profile")?;
-    let to16: Transform<[f32; 3], [u16; 3], ThreadContext> =
-        Transform::new_flags_context(ctx.clone(), &working(&ctx), PixelFormat::RGB_FLT, &enc, PixelFormat::RGB_16, Intent::RelativeColorimetric, Flags::default()).map_err(|e| e.to_string())?;
     let all: &[[f32; 3]] = bytemuck_cast(&proxy.data);
-    let step = (all.len() / 200_000).max(1);
+    let step = (all.len() / 100_000).max(1);
     let sample: Vec<[f32; 3]> = all.iter().step_by(step).copied().collect();
-    let mut px16 = vec![[0u16; 3]; sample.len()];
-    to16.transform_pixels(&sample, &mut px16);
+    if sample.is_empty() {
+        return Ok(0.0);
+    }
+    let xyz = Profile::new_xyz_context(&ctx);
     let printer = load_or_srgb(&ctx, Some(printer_icc));
-    let tr: Transform<[u16; 3], [u16; 3], ThreadContext> = Transform::new_proofing_context(
-        ctx.clone(),
-        &enc,
-        PixelFormat::RGB_16,
-        &Profile::new_srgb_context(&ctx),
-        PixelFormat::RGB_16,
-        &printer,
-        Intent::RelativeColorimetric,
-        Intent::RelativeColorimetric,
-        Flags::GAMUT_CHECK | Flags::SOFT_PROOFING | Flags::BLACKPOINT_COMPENSATION,
-    )
-    .map_err(|e| e.to_string())?;
-    let mut out = vec![[0u16; 3]; px16.len()];
-    tr.transform_pixels(&px16, &mut out);
-    let n = out.iter().filter(|p| **p == ALARM).count();
-    Ok(n as f64 / out.len() as f64)
+    let rel = Intent::RelativeColorimetric;
+    let to_xyz: Transform<[f32; 3], [f64; 3], ThreadContext> = Transform::new_flags_context(ctx.clone(), &working(&ctx), PixelFormat::RGB_FLT, &xyz, PixelFormat::XYZ_DBL, rel, Flags::default()).map_err(|e| e.to_string())?;
+    let to_dev: Transform<[f32; 3], [u16; 3], ThreadContext> = Transform::new_flags_context(ctx.clone(), &working(&ctx), PixelFormat::RGB_FLT, &printer, PixelFormat::RGB_16, rel, Flags::BLACKPOINT_COMPENSATION).map_err(|e| e.to_string())?;
+    let back: Transform<[u16; 3], [f64; 3], ThreadContext> = Transform::new_flags_context(ctx.clone(), &printer, PixelFormat::RGB_16, &xyz, PixelFormat::XYZ_DBL, rel, Flags::default()).map_err(|e| e.to_string())?;
+    let (mut want, mut dev, mut got) = (vec![[0f64; 3]; sample.len()], vec![[0u16; 3]; sample.len()], vec![[0f64; 3]; sample.len()]);
+    to_xyz.transform_pixels(&sample, &mut want);
+    to_dev.transform_pixels(&sample, &mut dev);
+    back.transform_pixels(&dev, &mut got);
+    // the black lcms itself compensates to; the device's (0,0,0) is not always the darkest thing the profile can make
+    let k = printer.detect_destination_black_point(rel).map(|b| [b.X, b.Y, b.Z]).unwrap_or_default();
+    let white = [D50.X, D50.Y, D50.Z];
+    let lab = |v: [f64; 3]| CIEXYZ { X: v[0], Y: v[1], Z: v[2] }.to_lab(&D50);
+    let n = want
+        .iter()
+        .zip(&got)
+        .filter(|(w, g)| {
+            let mapped = [0, 1, 2].map(|c| k[c] + w[c] * (white[c] - k[c]) / white[c]);
+            lab(mapped).cie2000_delta_e(&lab(**g), 1.0, 1.0, 1.0) > CLIP_DE
+        })
+        .count();
+    Ok(n as f64 / sample.len() as f64)
 }
 
 /// Floyd-Steinberg (serpentine) quantization of 0..1 floats to 8 bit.
@@ -397,8 +418,8 @@ pub fn render_display(proxy: &Proxy, display_icc: Option<&[u8]>, proof: Option<(
                 &display,
                 PixelFormat::RGB_8,
                 &load_or_srgb(&ctx, Some(icc)),
-                Intent::RelativeColorimetric,
                 intent,
+                Intent::RelativeColorimetric,
                 Flags::SOFT_PROOFING | Flags::BLACKPOINT_COMPENSATION,
             ),
             None => Transform::new_flags_context(ctx.clone(), &working(&ctx), PixelFormat::RGB_FLT, &display, PixelFormat::RGB_8, Intent::RelativeColorimetric, Flags::BLACKPOINT_COMPENSATION),

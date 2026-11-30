@@ -1,4 +1,4 @@
-//! Image decoding (PNG, TIFF, JPEG) to 16-bit RGB plus the embedded ICC profile.
+//! Image decoding (PNG, TIFF, JPEG, HEIC/HEIF/AVIF) to 16-bit RGB plus the embedded ICC profile.
 
 use std::io::Cursor;
 use std::path::Path;
@@ -10,6 +10,8 @@ pub struct Image {
     pub rgb: Vec<u16>,
     /// Embedded ICC profile bytes; `None` means untagged (treated as sRGB).
     pub icc: Option<Vec<u8>>,
+    /// What the Photo line in the sidebar says instead of the profile name (inferred or damaged color, converted gray/CMYK).
+    pub note: Option<String>,
 }
 
 impl Image {
@@ -23,7 +25,7 @@ impl Image {
                 d.copy_from_slice(&self.rgb[s..s + 3]);
             }
         });
-        Image { w: h, h: w, rgb, icc: self.icc.clone() }
+        Image { w: h, h: w, rgb, icc: self.icc.clone(), note: self.note.clone() }
     }
 }
 
@@ -35,7 +37,7 @@ impl Image {
                 rgb.extend_from_slice(px);
             }
         }
-        Image { w: self.w, h: self.h, rgb, icc: self.icc.clone() }
+        Image { w: self.w, h: self.h, rgb, icc: self.icc.clone(), note: self.note.clone() }
     }
 
     fn rotate_180(&self) -> Image {
@@ -43,7 +45,7 @@ impl Image {
         for px in self.rgb.chunks_exact(3).rev() {
             rgb.extend_from_slice(px);
         }
-        Image { w: self.w, h: self.h, rgb, icc: self.icc.clone() }
+        Image { w: self.w, h: self.h, rgb, icc: self.icc.clone(), note: self.note.clone() }
     }
 
     fn transpose(&self) -> Image {
@@ -55,7 +57,7 @@ impl Image {
                 rgb[d..d + 3].copy_from_slice(&self.rgb[s..s + 3]);
             }
         }
-        Image { w: h, h: w, rgb, icc: self.icc.clone() }
+        Image { w: h, h: w, rgb, icc: self.icc.clone(), note: self.note.clone() }
     }
 
     /// Apply an EXIF Orientation value (1-8) so the result is upright.
@@ -118,22 +120,63 @@ fn png_exif(d: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn tiff_orientation(t: &[u8]) -> Option<u16> {
-    let le = match t.get(..4)? {
-        b"II*\0" => true,
-        b"MM\0*" => false,
-        _ => return None,
-    };
-    let u16_at = |o: usize| t.get(o..o + 2).map(|b| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
-    let u32_at = |o: usize| t.get(o..o + 4).map(|b| if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) });
-    let ifd = u32_at(4)? as usize;
-    for n in 0..u16_at(ifd)? as usize {
-        let e = ifd + 2 + n * 12;
-        if u16_at(e)? == 0x0112 {
-            return u16_at(e + 8);
-        }
+/// Minimal TIFF/EXIF structure reader.
+struct Tf<'a> {
+    t: &'a [u8],
+    le: bool,
+}
+
+impl<'a> Tf<'a> {
+    fn new(t: &'a [u8]) -> Option<Self> {
+        let le = match t.get(..4)? {
+            b"II*\0" => true,
+            b"MM\0*" => false,
+            _ => return None,
+        };
+        Some(Tf { t, le })
     }
-    None
+    fn u16_at(&self, o: usize) -> Option<u16> {
+        self.t.get(o..o + 2).map(|b| if self.le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    }
+    fn u32_at(&self, o: usize) -> Option<u32> {
+        self.t.get(o..o + 4).map(|b| if self.le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) })
+    }
+    /// Offset of the entry for `tag` in the IFD at `ifd`; its value (or inline data) starts 8 bytes in.
+    fn find(&self, ifd: usize, tag: u16) -> Option<usize> {
+        (0..self.u16_at(ifd)? as usize).map(|n| ifd + 2 + n * 12).find(|&e| self.u16_at(e) == Some(tag))
+    }
+    fn sub_ifd(&self, ifd: usize, tag: u16) -> Option<usize> {
+        self.u32_at(self.find(ifd, tag)? + 8).map(|v| v as usize)
+    }
+}
+
+fn tiff_orientation(t: &[u8]) -> Option<u16> {
+    let f = Tf::new(t)?;
+    f.u16_at(f.find(f.u32_at(4)? as usize, 0x0112)? + 8)
+}
+
+/// What EXIF says about the color of a JPEG that carries no ICC profile.
+#[derive(Debug, PartialEq)]
+pub enum ExifColor {
+    Srgb,
+    AdobeRgb,
+    Unknown,
+}
+
+/// EXIF ColorSpace (1 = sRGB; 0xFFFF = uncalibrated) with the Interoperability index (R03 = Adobe RGB, R98 = sRGB).
+pub fn exif_color(data: &[u8]) -> ExifColor {
+    let r = (|| {
+        let f = Tf::new(jpeg_exif(data)?)?;
+        let exif = f.sub_ifd(f.u32_at(4)? as usize, 0x8769)?;
+        let space = f.find(exif, 0xA001).and_then(|e| f.u16_at(e + 8));
+        let interop = f.sub_ifd(exif, 0xA005).and_then(|i| f.find(i, 0x0001)).and_then(|e| f.t.get(e + 8..e + 11));
+        Some(match (space, interop) {
+            (Some(1), _) => ExifColor::Srgb,
+            (_, Some(b"R03")) => ExifColor::AdobeRgb,
+            _ => ExifColor::Unknown,
+        })
+    })();
+    r.unwrap_or(ExifColor::Unknown)
 }
 
 pub fn load(path: &Path) -> Result<Image, String> {
@@ -142,20 +185,25 @@ pub fn load(path: &Path) -> Result<Image, String> {
 }
 
 pub fn decode(data: &[u8]) -> Result<Image, String> {
+    if crate::heic::sniff(data) {
+        // libheif already applied irot/imir; the EXIF Orientation in a HEIC must not turn it a second time.
+        return crate::heic::decode(data);
+    }
     let img = decode_raw(data)?;
     Ok(img.oriented(exif_orientation(data)))
 }
 
 fn decode_raw(data: &[u8]) -> Result<Image, String> {
-    if data.starts_with(&[0x89, b'P', b'N', b'G']) {
-        decode_png(data)
+    let (img, gray) = if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        decode_png(data)?
     } else if data.starts_with(&[0xFF, 0xD8]) {
-        decode_jpeg(data)
+        decode_jpeg(data)?
     } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
-        decode_tiff(data)
+        decode_tiff(data)?
     } else {
-        Err("unsupported file type (need PNG, TIFF or JPEG)".into())
-    }
+        return Err("unsupported file type (need PNG, TIFF, JPEG, HEIC or AVIF)".into());
+    };
+    Ok(crate::source::settle(img, gray))
 }
 
 /// Expand samples of any channel layout to RGB16, dropping alpha by compositing on white.
@@ -183,15 +231,24 @@ fn to_rgb16(samples: &[u16], channels: usize, max: u32) -> Vec<u16> {
     out
 }
 
-fn decode_png(data: &[u8]) -> Result<Image, String> {
+fn decode_png(data: &[u8]) -> Result<(Image, bool), String> {
     let mut dec = png::Decoder::new(Cursor::new(data));
     dec.set_transformations(png::Transformations::EXPAND);
     let mut reader = dec.read_info().map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; reader.output_buffer_size().ok_or("image too large")?];
     let fr = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let info = reader.info();
-    let icc = info.icc_profile.as_ref().map(|c| c.to_vec()).or_else(|| png_implicit_profile(info));
+    // PNG 3rd edition: cICP takes precedence over iCCP.
+    let icc = if info.coding_independent_code_points.is_some() {
+        png_implicit_profile(info)?
+    } else {
+        match info.icc_profile.as_ref() {
+            Some(c) => Some(c.to_vec()),
+            None => png_implicit_profile(info)?,
+        }
+    };
     let ch = fr.color_type.samples();
+    let gray = ch <= 2;
     if ch == 3 {
         // Opaque RGB (the common export): widen straight to 16 bit in parallel, same values as `to_rgb16`.
         use rayon::prelude::*;
@@ -200,28 +257,23 @@ fn decode_png(data: &[u8]) -> Result<Image, String> {
             png::BitDepth::Sixteen => raw.par_chunks(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect(),
             _ => raw.par_iter().map(|&v| v as u16 * 257).collect(),
         };
-        return Ok(Image { w: fr.width as usize, h: fr.height as usize, rgb, icc });
+        return Ok((Image { w: fr.width as usize, h: fr.height as usize, rgb, icc, note: None }, false));
     }
     let (samples, max): (Vec<u16>, u32) = match fr.bit_depth {
         png::BitDepth::Sixteen => (buf[..fr.buffer_size()].chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect(), 65535),
         _ => (buf[..fr.buffer_size()].iter().map(|&v| v as u16).collect(), 255),
     };
-    Ok(Image { w: fr.width as usize, h: fr.height as usize, rgb: to_rgb16(&samples, ch, max), icc })
+    Ok((Image { w: fr.width as usize, h: fr.height as usize, rgb: to_rgb16(&samples, ch, max), icc, note: None }, gray))
 }
 
 /// Profiles implied by cICP, sRGB, or (only when nothing else is present) gAMA/cHRM.
-fn png_implicit_profile(info: &png::Info) -> Option<Vec<u8>> {
-    use crate::color::{rgb_profile_bytes, Curve, P3, REC709};
+fn png_implicit_profile(info: &png::Info) -> Result<Option<Vec<u8>>, String> {
+    use crate::color::{rgb_profile_bytes, Curve, REC709};
     if let Some(c) = &info.coding_independent_code_points {
-        return match (c.color_primaries, c.transfer_function) {
-            (1, 13) | (1, 1) | (1, 6) => None, // BT.709 primaries with sRGB-like transfer: sRGB
-            (12, 13) => rgb_profile_bytes(P3, Curve::Srgb),
-            (12, 1) => rgb_profile_bytes(P3, Curve::Gamma(2.4)),
-            _ => None,
-        };
+        return crate::source::cicp_profile(c.color_primaries, c.transfer_function);
     }
     if info.srgb.is_some() {
-        return None;
+        return Ok(None);
     }
     let gamma = info.gamma().map(|g| g.into_value() as f64);
     let prim = info.chromaticities().map(|c| {
@@ -229,7 +281,7 @@ fn png_implicit_profile(info: &png::Info) -> Option<Vec<u8>> {
         ([f(c.red), f(c.green), f(c.blue)], f(c.white))
     });
     if gamma.is_none() && prim.is_none() {
-        return None;
+        return Ok(None);
     }
     let ((r, g, b), w) = match prim {
         Some(([r, g, b], w)) => ((r, g, b), w),
@@ -239,24 +291,82 @@ fn png_implicit_profile(info: &png::Info) -> Option<Vec<u8>> {
         Some(g) if g > 0.0 => Curve::Gamma(1.0 / g),
         _ => Curve::Srgb,
     };
-    rgb_profile_bytes(((r, g, b), w), curve)
+    Ok(rgb_profile_bytes(((r, g, b), w), curve))
 }
 
-fn decode_jpeg(data: &[u8]) -> Result<Image, String> {
+/// Adobe APP14 present? (Adobe CMYK/YCCK files store ink inverted.)
+fn jpeg_has_adobe(d: &[u8]) -> bool {
+    jpeg_segments(d).any(|(m, b)| m == 0xEE && b.starts_with(b"Adobe"))
+}
+
+/// Sample precision from the SOF header (8 for baseline; up to 16 for lossless).
+fn jpeg_precision(d: &[u8]) -> u32 {
+    jpeg_segments(d).find(|(m, _)| matches!(m, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF)).and_then(|(_, b)| b.first().copied()).unwrap_or(8) as u32
+}
+
+fn jpeg_segments(d: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut i = 2;
+    std::iter::from_fn(move || {
+        if i + 4 > d.len() || d[i] != 0xFF {
+            return None;
+        }
+        let m = d[i + 1];
+        let len = u16::from_be_bytes([d[i + 2], d[i + 3]]) as usize;
+        let body = d.get(i + 4..i + 2 + len)?;
+        i += 2 + len;
+        // stop after the frame header: later segments are scan data
+        if m == 0xDA || m == 0xD9 {
+            return None;
+        }
+        Some((m, body))
+    })
+}
+
+fn decode_jpeg(data: &[u8]) -> Result<(Image, bool), String> {
     let mut dec = jpeg_decoder::Decoder::new(Cursor::new(data));
     let px = dec.decode().map_err(|e| e.to_string())?;
     let info = dec.info().ok_or("no jpeg info")?;
-    let ch = match info.pixel_format {
-        jpeg_decoder::PixelFormat::L8 => 1,
-        jpeg_decoder::PixelFormat::RGB24 => 3,
-        jpeg_decoder::PixelFormat::L16 => return Err("16-bit gray JPEG unsupported".into()),
-        jpeg_decoder::PixelFormat::CMYK32 => return Err("CMYK JPEG unsupported".into()),
+    let (w, h) = (info.width as usize, info.height as usize);
+    let mut icc = dec.icc_profile();
+    let mut note = None;
+    let (rgb, gray) = match info.pixel_format {
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            // jpeg-decoder returns 255 - stored; Adobe files store inverted ink, so only non-Adobe files need flipping back.
+            let adobe = jpeg_has_adobe(data);
+            let ink: Vec<u16> = px.iter().map(|&v| (if adobe { v } else { 255 - v }) as u16 * 257).collect();
+            match icc.take().and_then(|p| crate::source::cmyk_to_rgb(&p, &ink)) {
+                Some((rgb, wide)) => {
+                    icc = Some(wide);
+                    note = Some("Photo: CMYK, converted with its own profile".to_string());
+                    (rgb, false)
+                }
+                None => {
+                    note = Some("Photo: CMYK without a usable color profile; colors are approximate".to_string());
+                    (crate::source::cmyk_naive(&ink), false)
+                }
+            }
+        }
+        jpeg_decoder::PixelFormat::L16 => {
+            let max = (1u32 << jpeg_precision(data).clamp(9, 16)) - 1;
+            let g: Vec<u16> = px.chunks_exact(2).map(|b| (u16::from_ne_bytes([b[0], b[1]]) as u32 * 65535 / max).min(65535) as u16).collect();
+            (to_rgb16(&g, 1, 65535), true)
+        }
+        f => {
+            let (ch, gray) = if f == jpeg_decoder::PixelFormat::L8 { (1, true) } else { (3, false) };
+            let samples: Vec<u16> = px.iter().map(|&v| v as u16).collect();
+            (to_rgb16(&samples, ch, 255), gray)
+        }
     };
-    let samples: Vec<u16> = px.iter().map(|&v| v as u16).collect();
-    Ok(Image { w: info.width as usize, h: info.height as usize, rgb: to_rgb16(&samples, ch, 255), icc: dec.icc_profile() })
+    // No embedded profile: the camera's EXIF color tags decide between sRGB and Adobe RGB.
+    if icc.is_none() && note.is_none() && !gray && exif_color(data) == ExifColor::AdobeRgb {
+        use crate::color::{rgb_profile_bytes, Curve, ADOBE_RGB};
+        icc = rgb_profile_bytes(ADOBE_RGB, Curve::Gamma(563.0 / 256.0));
+        note = Some("Photo: Adobe RGB (from the camera's color tag)".into());
+    }
+    Ok((Image { w, h, rgb, icc, note }, gray))
 }
 
-fn decode_tiff(data: &[u8]) -> Result<Image, String> {
+fn decode_tiff(data: &[u8]) -> Result<(Image, bool), String> {
     use tiff::decoder::{Decoder, DecodingResult};
     use tiff::tags::Tag;
     use tiff::ColorType;
@@ -276,5 +386,5 @@ fn decode_tiff(data: &[u8]) -> Result<Image, String> {
         DecodingResult::U16(v) => (v, 65535),
         _ => return Err("unsupported TIFF sample format".into()),
     };
-    Ok(Image { w: w as usize, h: h as usize, rgb: to_rgb16(&samples, ch, max), icc })
+    Ok((Image { w: w as usize, h: h as usize, rgb: to_rgb16(&samples, ch, max), icc, note: None }, ch <= 2))
 }

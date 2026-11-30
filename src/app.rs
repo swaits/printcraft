@@ -210,7 +210,7 @@ impl App {
         let folder = self.store.last_folder.clone().map(PathBuf::from).filter(|d| d.is_dir());
         std::thread::spawn(move || {
             let dialog = || {
-                let d = rfd::FileDialog::new().add_filter("Images", &["png", "tif", "tiff", "jpg", "jpeg"]);
+                let d = rfd::FileDialog::new().add_filter("Images", &["png", "tif", "tiff", "jpg", "jpeg", "heic", "heif", "avif"]);
                 folder.clone().map_or(d.clone(), |f| d.set_directory(f)).pick_file()
             };
             let path = match path.or_else(dialog) {
@@ -491,6 +491,9 @@ impl App {
                             self.color_gen += 1; // drop jobs for the previous photo
                             self.refresh_color(ctx, true, false);
                             self.status.clear();
+                            if let Some(n) = self.img.as_ref().and_then(|i| i.note.clone()).filter(|n| n == crate::source::DAMAGED) {
+                                self.status = n;
+                            }
                         }
                         Err(e) if e.is_empty() => {}
                         Err(e) => self.status = e,
@@ -1047,6 +1050,14 @@ impl App {
                 }
             });
         });
+        let mismatch = self.profile.and_then(|i| self.prof_desc.get(i)).zip(self.sel.and_then(|i| self.printers.get(i))).and_then(|(d, p)| {
+            let stem = self.profile.and_then(|i| self.profiles.get(i)).map(|(s, _)| s.as_str()).unwrap_or("");
+            profiles::mismatch_note(&format!("{d} {stem}"), &format!("{} {} {}", p.make_model, p.info, p.name))
+        });
+        if let Some(m) = &mismatch {
+            ui.add_space(-6.0);
+            style::note(ui, m, style::WARN, 16.0, false);
+        }
         let ctx = ui.ctx().clone();
         if let Some(p) = pick {
             self.set_profile(&ctx, p, true);
@@ -1063,6 +1074,8 @@ impl App {
             });
         }
         let src = match self.img.as_ref().and_then(|i| i.icc.as_ref()) {
+            _ if self.img.as_ref().and_then(|i| i.note.as_deref()) == Some(crate::source::DAMAGED) => "Photo: damaged color information, treated as sRGB".into(),
+            _ if self.img.as_ref().is_some_and(|i| i.note.is_some()) => self.img.as_ref().and_then(|i| i.note.clone()).unwrap_or_default(),
             Some(d) => format!("Photo: {}", color::profile_description(d).unwrap_or_else(|| "embedded profile".into())),
             None if self.img.is_some() => "Photo: untagged, treated as sRGB".into(),
             None => "Photo: –".into(),

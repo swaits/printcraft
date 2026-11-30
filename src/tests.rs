@@ -134,8 +134,8 @@ fn adobergb_tag_changes_output_and_matches_lcms_reference() {
     let icc = adobe_icc();
     let (w, h) = (64, 48);
     let px = pattern(w, h);
-    let tagged = Image { w, h, rgb: px.clone(), icc: Some(icc.clone()) };
-    let untagged = Image { w, h, rgb: px.clone(), icc: None };
+    let tagged = Image { w, h, rgb: px.clone(), icc: Some(icc.clone()), note: None };
+    let untagged = Image { w, h, rgb: px.clone(), icc: None, note: None };
     let a = render(&tagged);
     let b = render(&untagged);
     let maxdiff = a.iter().zip(&b).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap();
@@ -169,7 +169,7 @@ fn sixteen_bit_gradient_has_no_step_over_one_after_dithering() {
             rgb.extend_from_slice(&[v, v, v]);
         }
     }
-    let out = render(&Image { w, h, rgb, icc: None });
+    let out = render(&Image { w, h, rgb, icc: None, note: None });
     let mut worst = 0;
     for y in 0..h {
         for x in 0..w {
@@ -186,7 +186,7 @@ fn sixteen_bit_gradient_has_no_step_over_one_after_dithering() {
     }
     assert!(worst <= 1, "largest neighbouring step {worst}");
     // and it really is dithered: a flat 16-bit value between two codes yields both codes
-    let flat = Image { w: 64, h: 64, rgb: vec![(128.5 / 255.0 * 65535.0) as u16; 64 * 64 * 3], icc: None };
+    let flat = Image { w: 64, h: 64, rgb: vec![(128.5 / 255.0 * 65535.0) as u16; 64 * 64 * 3], icc: None, note: None };
     let o = render(&flat);
     assert!(o.iter().any(|&v| v == o.iter().copied().min().unwrap()) && o.iter().max() != o.iter().min());
 }
@@ -215,6 +215,91 @@ fn gamut_check_switches_intent() {
     let p = plan(&outside, Some(&printer));
     assert_eq!(p.intent, Intent::Perceptual, "{p:?}");
     assert!(plan(&outside, None).driver_color);
+}
+
+// ---------------------------------------------------------------- printer profile: intent and soft proof
+
+const CP1200: &[u8] = include_bytes!("../tests/fixtures/Canon_Selphy_CP1200_srgb.icc");
+const PROPHOTO_FOR_TEST: Primaries = (((0.7347, 0.2653), (0.1596, 0.8404), (0.0366, 0.0001)), (0.3457, 0.3585));
+
+/// Linear working-space pixels of 8-bit values in the given RGB space.
+fn proxy_of(rgb8: &[[u8; 3]], space: Primaries, curve: Curve) -> Proxy {
+    let ctx = lcms2::ThreadContext::new();
+    let icc = rgb_profile_bytes(space, curve).unwrap();
+    let src = Profile::new_icc_context(&ctx, &icc).unwrap();
+    let work = rgb_profile_bytes(PROPHOTO_FOR_TEST, Curve::Linear).unwrap();
+    let work = Profile::new_icc_context(&ctx, &work).unwrap();
+    let tr: Transform<[u8; 3], [f32; 3], _> = Transform::new_flags_context(ctx.clone(), &src, PixelFormat::RGB_8, &work, PixelFormat::RGB_FLT, Intent::RelativeColorimetric, Flags::default()).unwrap();
+    let mut out = vec![[0f32; 3]; rgb8.len()];
+    tr.transform_pixels(rgb8, &mut out);
+    Proxy { w: rgb8.len(), h: 1, data: out.into_iter().flatten().collect(), scale: 1.0 }
+}
+
+/// A dark, mostly olive photo like the owner's DSC09605: a quarter of the pixels are darker than the printer's own
+/// black, the rest are dark to middle tones with modest color. Deterministic.
+fn dark_photo() -> Vec<[u8; 3]> {
+    (0..4000u32)
+        .map(|i| {
+            let t = (i.wrapping_mul(2654435761) >> 8) % 1000;
+            let f = t as f64 / 1000.0;
+            if i % 4 == 0 {
+                [(f * 22.0) as u8, (f * 24.0) as u8, (f * 14.0) as u8] // shadows, darker than the printer's black
+            } else {
+                [(25.0 + f * 110.0) as u8, (30.0 + f * 120.0) as u8, (12.0 + f * 60.0) as u8]
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn dark_photo_is_not_called_out_of_gamut_for_being_dark() {
+    let p = plan(&proxy_of(&dark_photo(), REC709, Curve::Srgb), Some(CP1200));
+    assert_eq!(p.intent, Intent::RelativeColorimetric, "{}", p.reason);
+}
+
+#[test]
+fn colors_the_printer_cannot_show_still_pick_perceptual() {
+    // fully saturated Display-P3 primaries and secondaries
+    let sat: Vec<[u8; 3]> = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255]].repeat(100);
+    let p = plan(&proxy_of(&sat, P3, Curve::Srgb), Some(CP1200));
+    assert_eq!(p.intent, Intent::Perceptual, "{}", p.reason);
+}
+
+fn srgb_lab(rgb: &[u8]) -> Vec<lcms2::CIELab> {
+    let ctx = lcms2::ThreadContext::new();
+    let lab = Profile::new_lab4_context(&ctx, &lcms2::CIExyY { x: 0.3457, y: 0.3585, Y: 1.0 }).unwrap();
+    let tr: Transform<[u8; 3], [f64; 3], _> = Transform::new_flags_context(ctx.clone(), &Profile::new_srgb_context(&ctx), PixelFormat::RGB_8, &lab, PixelFormat::Lab_DBL, Intent::RelativeColorimetric, Flags::default()).unwrap();
+    let px: Vec<[u8; 3]> = rgb.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let mut out = vec![[0f64; 3]; px.len()];
+    tr.transform_pixels(&px, &mut out);
+    out.into_iter().map(|v| lcms2::CIELab { L: v[0], a: v[1], b: v[2] }).collect()
+}
+
+#[test]
+fn soft_proof_shows_the_printers_black_and_real_color_changes() {
+    use lcms2::CIELabExt;
+    let mut px = dark_photo();
+    px.extend([[0, 0, 0], [255, 255, 255]]);
+    let proxy = proxy_of(&px, REC709, Curve::Srgb);
+    let rgb = |d: &Display| d.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>();
+    let plain = srgb_lab(&rgb(&render_display(&proxy, None, None).unwrap()));
+    let proofed = srgb_lab(&rgb(&render_display(&proxy, None, Some((CP1200, Intent::Perceptual))).unwrap()));
+    let mean = plain.iter().zip(&proofed).map(|(a, b)| a.cie2000_delta_e(b, 1.0, 1.0, 1.0)).sum::<f64>() / plain.len() as f64;
+    assert!(mean > 3.0, "mean DeltaE2000 proof vs plain {mean}");
+    let (black, white) = (proofed[proofed.len() - 2], proofed[proofed.len() - 1]);
+    assert!(black.L >= 12.0, "proofed black L* {}", black.L);
+    assert!(white.L > 97.0, "paper white shows as screen white, L* {}", white.L);
+}
+
+/// The owner's X-Rite profile is not redistributable, so it is read from his profile folder and the test is skipped without it.
+#[test]
+fn xrite_profile_with_its_tinted_black_still_gets_relative_colorimetric() {
+    let Some(icc) = std::env::var_os("HOME").and_then(|h| std::fs::read(std::path::Path::new(&h).join(".local/share/printcraft/profiles/ICC-Profile165-CP1500.icc")).ok()) else {
+        eprintln!("skipped: ICC-Profile165-CP1500.icc is not installed");
+        return;
+    };
+    let p = plan(&proxy_of(&dark_photo(), REC709, Curve::Srgb), Some(&icc));
+    assert_eq!(p.intent, Intent::RelativeColorimetric, "{}", p.reason);
 }
 
 // ---------------------------------------------------------------- IPP
@@ -352,7 +437,7 @@ fn e2e(short: &str) {
     let media = caps.media.iter().find(|m| m.name.starts_with("na_index-4x6")).unwrap().clone();
     assert!(media.borderless);
     let (w, h) = (300, 200);
-    let img = Image { w, h, rgb: pattern(w, h), icc: Some(adobe_icc()) };
+    let img = Image { w, h, rgb: pattern(w, h), icc: Some(adobe_icc()), note: None };
     let dpi = cups::pick_dpi(&caps);
     let lay = layout::layout(&layout::Params {
         paper_mm: (media.w as f64 / 100.0, media.h as f64 / 100.0),
@@ -643,7 +728,7 @@ fn fake_printer() -> (u16, ReqLog) {
 }
 
 fn selphy_caps() -> (cups::Caps, cups::Media) {
-    let media = cups::Media { name: "jpn_hagaki_100x148mm".into(), label: "4x6".into(), w: 10000, h: 14800, borderless: true, margins: [370, 250, 250, 370], source: Some("photo".into()), media_type: Some("photographic".into()), canvas_pt: None, borderless_option: false };
+    let media = cups::Media { name: "jpn_hagaki_100x148mm".into(), label: "4x6".into(), w: 10000, h: 14800, borderless: true, margins: [370, 250, 250, 370], source: Some("photo".into()), media_type: Some("photographic".into()), canvas_pt: None, borderless_option: false, raw_color_option: false };
     let caps = cups::Caps {
         media: vec![media.clone()],
         dpi_supported: vec![300],
@@ -779,7 +864,7 @@ mod calibrated_selphy {
                 rgb.extend_from_slice(&if edge { [65535, 0, 0] } else { [32768, 32768, 32768] });
             }
         }
-        crate::imgio::Image { w, h, rgb, icc: None }
+        crate::imgio::Image { w, h, rgb, icc: None, note: None }
     }
 
     /// Edges (top, bottom, left, right) of the printed area in the device raster, measured along its middle
@@ -898,4 +983,333 @@ mod calibrated_selphy {
         let (_, c) = job::restore(&caps(), &prefs("original"), (1800, 1200), Some("original")).unwrap();
         assert_eq!(c.size, Size::Full, "an explicit own shape resolves too");
     }
+}
+
+// ---------------------------------------------------------------- source color detection
+
+fn insert_segment(jpeg: &[u8], marker: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = jpeg[..2].to_vec();
+    out.extend_from_slice(&[0xFF, marker]);
+    out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(body);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+/// EXIF APP1 body: ColorSpace tag, optionally the Interoperability index.
+fn exif_color_app1(space: u16, interop: Option<&[u8; 4]>) -> Vec<u8> {
+    let mut t = b"II*\0".to_vec();
+    t.extend_from_slice(&8u32.to_le_bytes());
+    // IFD0 at 8: one entry, Exif IFD pointer -> 26
+    t.extend_from_slice(&1u16.to_le_bytes());
+    t.extend_from_slice(&[0x69, 0x87, 4, 0, 1, 0, 0, 0]);
+    t.extend_from_slice(&26u32.to_le_bytes());
+    t.extend_from_slice(&0u32.to_le_bytes());
+    // Exif IFD at 26: ColorSpace, Interop pointer -> 56
+    let n = if interop.is_some() { 2u16 } else { 1 };
+    t.extend_from_slice(&n.to_le_bytes());
+    t.extend_from_slice(&[0x01, 0xA0, 3, 0, 1, 0, 0, 0]);
+    t.extend_from_slice(&(space as u32).to_le_bytes());
+    if interop.is_some() {
+        t.extend_from_slice(&[0x05, 0xA0, 4, 0, 1, 0, 0, 0]);
+        t.extend_from_slice(&56u32.to_le_bytes());
+    }
+    t.extend_from_slice(&0u32.to_le_bytes());
+    if let Some(i) = interop {
+        assert_eq!(t.len(), 56);
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&[0x01, 0x00, 2, 0, 4, 0, 0, 0]);
+        t.extend_from_slice(i);
+        t.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let mut b = b"Exif\0\0".to_vec();
+    b.extend(t);
+    b
+}
+
+fn flat_jpeg(rgb: [u8; 3]) -> Vec<u8> {
+    let px: Vec<u8> = (0..16 * 16).flat_map(|_| rgb).collect();
+    let mut out = Vec::new();
+    jpeg_encoder::Encoder::new(&mut out, 100).encode(&px, 16, 16, jpeg_encoder::ColorType::Rgb).unwrap();
+    out
+}
+
+fn center_srgb(img: &Image) -> [u8; 3] {
+    let out = render(img);
+    let i = (img.h / 2 * img.w + img.w / 2) * 3;
+    [out[i], out[i + 1], out[i + 2]]
+}
+
+#[test]
+fn icc_v2_and_v4_profiles_are_read_from_png_tiff_jpeg() {
+    let v4 = adobe_icc();
+    let mut p = Profile::new_icc(&v4).unwrap();
+    p.set_version(2.1);
+    let v2 = p.icc().unwrap();
+    assert_ne!(v2[8], v4[8], "v2 and v4 differ in the version byte");
+    let (w, h) = (48, 32);
+    let px = pattern(w, h);
+    for icc in [v2, v4] {
+        assert_eq!(imgio::decode(&png_bytes(&px, w, h, Some(&icc))).unwrap().icc.as_deref(), Some(&icc[..]));
+        assert_eq!(imgio::decode(&tiff_bytes(&px, w, h, &icc)).unwrap().icc.as_deref(), Some(&icc[..]));
+        assert_eq!(imgio::decode(&jpeg_bytes(&px, w, h, &icc)).unwrap().icc.as_deref(), Some(&icc[..]));
+    }
+}
+
+#[test]
+fn exif_r03_jpeg_is_adobe_rgb_and_prints_more_saturated() {
+    let green = [90, 190, 90];
+    let plain = flat_jpeg(green);
+    let r03 = insert_segment(&plain, 0xE1, &exif_color_app1(0xFFFF, Some(b"R03\0")));
+    let srgb_tag = insert_segment(&plain, 0xE1, &exif_color_app1(1, Some(b"R98\0")));
+    let uncal_no_interop = insert_segment(&plain, 0xE1, &exif_color_app1(0xFFFF, None));
+    let a = imgio::decode(&r03).unwrap();
+    assert!(a.icc.as_deref().is_some_and(is_rgb), "R03 -> Adobe RGB profile");
+    assert!(a.note.as_deref().unwrap().contains("Adobe RGB"));
+    for (name, j) in [("untagged", &plain), ("EXIF sRGB", &srgb_tag), ("uncalibrated without R03", &uncal_no_interop)] {
+        let s = imgio::decode(j).unwrap();
+        assert!(s.icc.is_none() && s.note.is_none(), "{name} stays sRGB");
+    }
+    let (pa, ps) = (center_srgb(&a), center_srgb(&imgio::decode(&plain).unwrap()));
+    assert!(pa[0] + 40 < ps[0] && pa[1] + 5 >= ps[1], "Adobe RGB green is more saturated than sRGB green: {pa:?} vs {ps:?}");
+    // a real ICC profile beats the EXIF tag
+    let both = jpeg_bytes(&pattern(16, 16), 16, 16, &adobe_icc());
+    let both = insert_segment(&both, 0xE1, &exif_color_app1(1, None));
+    assert!(imgio::decode(&both).unwrap().icc.is_some(), "embedded ICC wins over EXIF sRGB");
+}
+
+#[test]
+fn untagged_16_bit_png_stays_16_bit_and_srgb() {
+    let px = pattern(24, 16);
+    let img = imgio::decode(&png_bytes(&px, 24, 16, None)).unwrap();
+    assert!(img.icc.is_none() && img.note.is_none());
+    assert_eq!(img.rgb, px);
+    assert!(img.rgb.iter().any(|v| v & 0xFF != 0 && (v >> 8) != (v & 0xFF)), "values really are 16 bit");
+}
+
+fn gray_icc() -> Vec<u8> {
+    let w = lcms2::CIExyY { x: 0.3457, y: 0.3585, Y: 1.0 };
+    Profile::new_gray(&w, &lcms2::ToneCurve::new(1.0)).unwrap().icc().unwrap()
+}
+
+fn gray_png(v: u16, icc: Option<&[u8]>) -> Vec<u8> {
+    let mut info = png::Info::with_size(8, 8);
+    info.color_type = png::ColorType::Grayscale;
+    info.bit_depth = png::BitDepth::Sixteen;
+    info.icc_profile = icc.map(|i| Cow::Owned(i.to_vec()));
+    let mut out = Vec::new();
+    let mut wr = png::Encoder::with_info(&mut out, info).unwrap().write_header().unwrap();
+    wr.write_image_data(&(0..64).flat_map(|_| v.to_be_bytes()).collect::<Vec<u8>>()).unwrap();
+    wr.finish().unwrap();
+    out
+}
+
+#[test]
+fn gray_icc_is_honoured_and_untagged_gray_is_srgb_gray() {
+    // A linear-gamma gray profile: code 32768 is half the light, about sRGB 0.735 (48000 of 65535).
+    let img = imgio::decode(&gray_png(32768, Some(&gray_icc()))).unwrap();
+    assert!(img.icc.is_none() && img.note.as_deref().unwrap().contains("gray"));
+    let g = img.rgb[0];
+    assert!((46000..50000).contains(&g) && img.rgb[1] == g && img.rgb[2] == g, "linear gray 0.5 -> sRGB gray, got {g}");
+    let plain = imgio::decode(&gray_png(32768, None)).unwrap();
+    assert!(plain.icc.is_none() && plain.note.is_none());
+    assert_eq!(plain.rgb[..3], [32768; 3], "untagged gray is sRGB gray: values unchanged");
+}
+
+/// A tiny CMYK printer profile (lut8, 2 grid points) in which cyan prints magenta, so the profile's use is visible.
+fn cmyk_icc() -> Vec<u8> {
+    fn lab(rgb: [f64; 3]) -> [u8; 3] {
+        let lin = |c: f64| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        let [r, g, b] = rgb.map(lin);
+        let x = 0.4360747 * r + 0.3850649 * g + 0.1430804 * b;
+        let y = 0.2225045 * r + 0.7168786 * g + 0.0606169 * b;
+        let z = 0.0139322 * r + 0.0971045 * g + 0.7141733 * b;
+        let f = |t: f64| if t > 216.0 / 24389.0 { t.cbrt() } else { (24389.0 / 27.0 * t + 16.0) / 116.0 };
+        let (fx, fy, fz) = (f(x / 0.9642), f(y), f(z / 0.8249));
+        let (l, a, bb) = (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz));
+        [(l * 2.55).round().clamp(0.0, 255.0) as u8, (a + 128.0).round().clamp(0.0, 255.0) as u8, (bb + 128.0).round().clamp(0.0, 255.0) as u8]
+    }
+    let s15 = |v: f64| ((v * 65536.0).round() as i32).to_be_bytes();
+    let mut lut = b"mft1\0\0\0\0".to_vec();
+    lut.extend_from_slice(&[4, 3, 2, 0]);
+    for v in [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+        lut.extend_from_slice(&s15(v));
+    }
+    for _ in 0..4 {
+        lut.extend(0..=255u8);
+    }
+    for i in 0..16 {
+        let (c, m, y, k) = ((i >> 3) & 1, (i >> 2) & 1, (i >> 1) & 1, i & 1);
+        let naive = if k == 1 { [0.0; 3] } else { [1.0 - c as f64, 1.0 - m as f64, 1.0 - y as f64] };
+        lut.extend_from_slice(&lab([naive[1], naive[0], naive[2]])); // red and green swapped
+    }
+    for _ in 0..3 {
+        lut.extend(0..=255u8);
+    }
+    let mut p = vec![0u8; 128];
+    p[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
+    p[12..24].copy_from_slice(b"prtrCMYKLab ");
+    p[36..40].copy_from_slice(b"acsp");
+    for (o, v) in [(68, 0.9642), (72, 1.0), (76, 0.8249)] {
+        p[o..o + 4].copy_from_slice(&s15(v));
+    }
+    let a2b0_at = 128 + 4 + 24;
+    p.extend_from_slice(&2u32.to_be_bytes());
+    p.extend_from_slice(b"A2B0");
+    p.extend_from_slice(&(a2b0_at as u32).to_be_bytes());
+    p.extend_from_slice(&(lut.len() as u32).to_be_bytes());
+    p.extend_from_slice(b"wtpt");
+    p.extend_from_slice(&((a2b0_at + lut.len()) as u32).to_be_bytes());
+    p.extend_from_slice(&20u32.to_be_bytes());
+    p.extend(lut);
+    p.extend_from_slice(b"XYZ \0\0\0\0");
+    for v in [0.9642, 1.0, 0.8249] {
+        p.extend_from_slice(&s15(v));
+    }
+    let n = p.len() as u32;
+    p[..4].copy_from_slice(&n.to_be_bytes());
+    p
+}
+
+fn cmyk_jpeg(ink: [u8; 4]) -> Vec<u8> {
+    let px: Vec<u8> = (0..16 * 16).flat_map(|_| ink).collect();
+    let mut out = Vec::new();
+    jpeg_encoder::Encoder::new(&mut out, 100).encode(&px, 16, 16, jpeg_encoder::ColorType::Cmyk).unwrap();
+    out
+}
+
+fn strip_adobe(jpeg: &[u8]) -> Vec<u8> {
+    let i = jpeg.windows(6).position(|w| w == [0xFF, 0xEE, 0, 14, b'A', b'd']).expect("encoder writes APP14");
+    [&jpeg[..i], &jpeg[i + 16..]].concat()
+}
+
+#[test]
+fn cmyk_jpeg_naive_inverted_and_profiled() {
+    let cyan = cmyk_jpeg([255, 0, 0, 0]);
+    // Adobe APP14 (inverted ink): cyan ink, converted plainly, is cyan: no red.
+    let a = imgio::decode(&cyan).unwrap();
+    assert!(a.icc.is_none() && a.note.as_deref().unwrap().contains("approximate"));
+    let p = &a.rgb[..3];
+    assert!(p[0] < 4000 && p[1] > 61000 && p[2] > 61000, "naive cyan {p:?}");
+    // Without APP14 the stored bytes are the ink itself, so the same file reads as black.
+    let b = imgio::decode(&strip_adobe(&cyan)).unwrap();
+    assert!(b.rgb[..3].iter().all(|&v| v < 4000), "no APP14: stored 0/255/255/255 is black, got {:?}", &b.rgb[..3]);
+    // With a CMYK profile: converted through it (this one prints cyan as magenta), result tagged as a wide RGB profile.
+    let icc = cmyk_icc();
+    assert!(Profile::new_icc(&icc).unwrap().color_space() == lcms2::ColorSpaceSignature::CmykData);
+    let with = insert_segment(&cyan, 0xE2, &[b"ICC_PROFILE\0\x01\x01".as_slice(), &icc].concat());
+    let c = imgio::decode(&with).unwrap();
+    assert!(c.icc.as_deref().is_some_and(is_rgb), "converted pixels carry a wide RGB profile");
+    assert!(c.note.as_deref().unwrap().contains("CMYK"));
+    let out = render(&c);
+    let i = (c.h / 2 * c.w + c.w / 2) * 3;
+    assert!(out[i] > 200 && out[i + 1] < 90 && out[i + 2] > 200, "profile used (cyan -> magenta): {:?}", &out[i..i + 3]);
+}
+
+#[test]
+fn png_cicp_beats_iccp_bt2020_works_and_hdr_is_refused() {
+    let adobe = adobe_icc();
+    let base = png_bytes(&pattern(8, 8), 8, 8, Some(&adobe));
+    let srgb = imgio::decode(&with_chunk(&base, b"cICP", &[1, 13, 0, 1])).unwrap();
+    assert!(srgb.icc.is_none(), "cICP sRGB overrides the iCCP Adobe RGB profile");
+    let p3 = imgio::decode(&with_chunk(&base, b"cICP", &[12, 13, 0, 1])).unwrap();
+    assert!(p3.icc.as_deref().is_some_and(|i| is_rgb(i) && i != &adobe[..]), "cICP P3 overrides iCCP");
+    let bt2020 = imgio::decode(&with_chunk(&base, b"cICP", &[9, 1, 0, 1])).unwrap();
+    assert!(bt2020.icc.as_deref().is_some_and(|i| is_rgb(i) && i != &adobe[..]), "BT.2020 SDR gets a profile");
+    for tf in [16u8, 18] {
+        let e = imgio::decode(&with_chunk(&base, b"cICP", &[9, tf, 0, 1])).err().expect("HDR refused");
+        assert_eq!(e, "This is an HDR photo; PrintCraft can't print HDR photos yet.");
+    }
+}
+
+#[test]
+fn broken_icc_falls_back_to_srgb_with_a_note_instead_of_failing() {
+    let note = "This photo's color information is damaged; treating it as standard sRGB.";
+    let px = pattern(16, 16);
+    let garbage = png_bytes(&px, 16, 16, Some(&[7u8; 300]));
+    let a = imgio::decode(&garbage).unwrap();
+    assert!(a.icc.is_none() && a.note.as_deref() == Some(note), "unparsable profile");
+    assert_eq!(a.rgb, px);
+    // parses, but is the wrong kind for an RGB photo
+    let wrong = png_bytes(&px, 16, 16, Some(&gray_icc()));
+    let b = imgio::decode(&wrong).unwrap();
+    assert!(b.icc.is_none() && b.note.as_deref() == Some(note), "gray profile on an RGB photo");
+    let cmyk = jpeg_bytes(&px, 16, 16, &cmyk_icc());
+    assert_eq!(imgio::decode(&cmyk).unwrap().note.as_deref(), Some(note), "CMYK profile on an RGB photo");
+    assert!(crate::color::Proxy::new(&a).is_ok(), "the fallback image loads and converts");
+}
+
+// HEIC / AVIF: fixtures are encoded with the system libheif (x265 / AV1 encoders).
+
+enum HeifTag {
+    Icc(Vec<u8>),
+    NclxP3,
+}
+
+fn heif_bytes(w: u32, h: u32, fmt: libheif_rs::CompressionFormat, tag: Option<HeifTag>, orient: libheif_rs::ImageOrientation) -> Vec<u8> {
+    use libheif_rs::*;
+    let mut img = Image::new(w, h, ColorSpace::Rgb(RgbChroma::Rgb)).unwrap();
+    img.create_plane(Channel::Interleaved, w, h, 24).unwrap();
+    let pl = img.planes_mut().interleaved.unwrap();
+    let stride = pl.stride;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            // left half saturated red, right half saturated blue
+            let c = if x < w as usize / 2 { [220, 30, 30] } else { [30, 30, 220] };
+            pl.data[y * stride + x * 3..][..3].copy_from_slice(&c);
+        }
+    }
+    match tag {
+        Some(HeifTag::Icc(d)) => img.set_color_profile_raw(&ColorProfileRaw::new(color_profile_types::PROF, d)).unwrap(),
+        Some(HeifTag::NclxP3) => {
+            let mut n = ColorProfileNCLX::new().unwrap();
+            n.set_color_primaries(ColorPrimaries::SMPTE_EG_432_1);
+            img.set_color_profile_nclx(&n).unwrap();
+        }
+        None => {}
+    }
+    let lib = LibHeif::new();
+    let mut ctx = HeifContext::new().unwrap();
+    let mut enc = lib.encoder_for_format(fmt).unwrap();
+    enc.set_quality(EncoderQuality::LossLess).unwrap();
+    let mut opts = EncodingOptions::default();
+    opts.set_image_orientation(orient);
+    ctx.encode_image(&img, &mut enc, Some(opts)).unwrap();
+    ctx.write_to_bytes().unwrap()
+}
+
+#[test]
+fn heic_with_p3_icc_and_with_nclx_and_untagged() {
+    use libheif_rs::{CompressionFormat::Hevc, ImageOrientation::Normal};
+    let p3 = rgb_profile_bytes(P3, Curve::Srgb).unwrap();
+    let a = imgio::decode(&heif_bytes(64, 48, Hevc, Some(HeifTag::Icc(p3.clone())), Normal)).unwrap();
+    assert_eq!((a.w, a.h), (64, 48));
+    assert_eq!(a.icc.as_deref(), Some(&p3[..]), "HEIC embedded ICC");
+    let n = imgio::decode(&heif_bytes(64, 48, Hevc, Some(HeifTag::NclxP3), Normal)).unwrap();
+    assert!(n.icc.as_deref().is_some_and(is_rgb) && n.note.as_deref().unwrap().contains("P3"), "HEIC nclx P3");
+    let u = imgio::decode(&heif_bytes(64, 48, Hevc, None, Normal)).unwrap();
+    assert!(u.icc.is_none(), "untagged HEIC is sRGB");
+    let c = &u.rgb[(24 * 64 + 8) * 3..][..3];
+    assert!(c[0] > 50000 && c[2] < 20000, "left half is red, got {c:?}");
+}
+
+#[test]
+fn avif_decodes_with_its_color_tag() {
+    use libheif_rs::{CompressionFormat::Av1, ImageOrientation::Normal};
+    let n = imgio::decode(&heif_bytes(64, 48, Av1, Some(HeifTag::NclxP3), Normal)).unwrap();
+    assert_eq!((n.w, n.h), (64, 48));
+    assert!(n.icc.as_deref().is_some_and(is_rgb), "AVIF nclx P3");
+    let p3 = rgb_profile_bytes(P3, Curve::Srgb).unwrap();
+    assert_eq!(imgio::decode(&heif_bytes(64, 48, Av1, Some(HeifTag::Icc(p3.clone())), Normal)).unwrap().icc.as_deref(), Some(&p3[..]));
+}
+
+#[test]
+fn heic_rotation_is_applied_exactly_once() {
+    use libheif_rs::{CompressionFormat::Hevc, ImageOrientation::Rotate90Cw};
+    let r = imgio::decode(&heif_bytes(64, 48, Hevc, None, Rotate90Cw)).unwrap();
+    assert_eq!((r.w, r.h), (48, 64), "quarter turn swaps the sides");
+    // left half red turned clockwise is the top half; a second turn would put it at the bottom
+    let top = &r.rgb[(8 * 48 + 24) * 3..][..3];
+    let bottom = &r.rgb[(56 * 48 + 24) * 3..][..3];
+    assert!(top[0] > 50000 && bottom[2] > 50000, "top {top:?} bottom {bottom:?}");
 }

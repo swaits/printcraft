@@ -1,0 +1,98 @@
+//! Where a photo's source color is decided. Decoders hand over the profile the file carries or implies (ICC bytes,
+//! cICP/nclx code points, an EXIF tag); this module turns that into one of: untagged (sRGB), a usable RGB profile, or
+//! pixels already converted (gray, CMYK). A broken profile never aborts a load: it becomes sRGB plus a plain note.
+
+use crate::color::{self, Curve, BT2020, P3, PROPHOTO, REC709};
+use crate::imgio::Image;
+use lcms2::{ColorSpaceSignature, Flags, Intent, PixelFormat, Profile, ThreadContext, Transform};
+use rayon::prelude::*;
+
+pub const DAMAGED: &str = "This photo's color information is damaged; treating it as standard sRGB.";
+pub const HDR: &str = "This is an HDR photo; PrintCraft can't print HDR photos yet.";
+
+/// Profile implied by ITU-T H.273 code points (PNG cICP, HEIF/AVIF nclx). `None` means sRGB. HDR transfers are refused.
+pub fn cicp_profile(primaries: u8, transfer: u8) -> Result<Option<Vec<u8>>, String> {
+    if matches!(transfer, 16 | 18) {
+        return Err(HDR.into());
+    }
+    let curve = match transfer {
+        8 => Curve::Linear,
+        1 | 6 | 14 | 15 => Curve::Gamma(2.4),
+        _ => Curve::Srgb,
+    };
+    Ok(match primaries {
+        1 if !matches!(transfer, 8) => None, // BT.709 primaries with an sRGB-like transfer
+        1 => color::rgb_profile_bytes(REC709, curve),
+        12 => color::rgb_profile_bytes(P3, curve),
+        9 => color::rgb_profile_bytes(BT2020, curve),
+        _ => None,
+    })
+}
+
+/// Gray image (R=G=B) with a gray profile -> sRGB pixels.
+fn gray_to_srgb(icc: &[u8], rgb: &[u16]) -> Option<Vec<u16>> {
+    let mut out = vec![0u16; rgb.len()];
+    let n = rgb.len() / 3;
+    let band = n.div_ceil(rayon::current_num_threads() * 2).max(1);
+    out.par_chunks_mut(band * 3).zip(rgb.par_chunks(band * 3)).try_for_each(|(o, i)| {
+        let ctx = ThreadContext::new();
+        let src = Profile::new_icc_context(&ctx, icc).ok()?;
+        let tr: Transform<u16, [u16; 3], ThreadContext> =
+            Transform::new_context(ctx.clone(), &src, PixelFormat::GRAY_16, &Profile::new_srgb_context(&ctx), PixelFormat::RGB_16, Intent::RelativeColorimetric).ok()?;
+        let g: Vec<u16> = i.chunks_exact(3).map(|p| p[0]).collect();
+        let o3: &mut [[u16; 3]] = unsafe { std::slice::from_raw_parts_mut(o.as_mut_ptr().cast(), o.len() / 3) };
+        tr.transform_pixels(&g, o3);
+        Some(())
+    })?;
+    Some(out)
+}
+
+/// CMYK ink amounts (0 = no ink), 16 bit, through the CMYK profile into a wide RGB space; returns pixels and its profile.
+pub fn cmyk_to_rgb(icc: &[u8], cmyk: &[u16]) -> Option<(Vec<u16>, Vec<u8>)> {
+    let wide = color::rgb_profile_bytes(PROPHOTO, Curve::Gamma(1.8))?;
+    let mut out = vec![0u16; cmyk.len() / 4 * 3];
+    let band = (cmyk.len() / 4).div_ceil(rayon::current_num_threads() * 2).max(1);
+    out.par_chunks_mut(band * 3).zip(cmyk.par_chunks(band * 4)).try_for_each(|(o, i)| {
+        let ctx = ThreadContext::new();
+        let src = Profile::new_icc_context(&ctx, icc).ok().filter(|p| p.color_space() == ColorSpaceSignature::CmykData)?;
+        let dst = Profile::new_icc_context(&ctx, &wide).ok()?;
+        let tr: Transform<[u16; 4], [u16; 3], ThreadContext> =
+            Transform::new_flags_context(ctx.clone(), &src, PixelFormat::CMYK_16, &dst, PixelFormat::RGB_16, Intent::Perceptual, Flags::default()).ok()?;
+        let i4: &[[u16; 4]] = unsafe { std::slice::from_raw_parts(i.as_ptr().cast(), i.len() / 4) };
+        let o3: &mut [[u16; 3]] = unsafe { std::slice::from_raw_parts_mut(o.as_mut_ptr().cast(), o.len() / 3) };
+        tr.transform_pixels(i4, o3);
+        Some(())
+    })?;
+    Some((out, wide))
+}
+
+/// Plain conversion for CMYK without a profile.
+pub fn cmyk_naive(cmyk: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(cmyk.len() / 4 * 3);
+    for p in cmyk.chunks_exact(4) {
+        let k = 65535 - p[3] as u32;
+        for c in &p[..3] {
+            out.push(((65535 - *c as u32) * k / 65535) as u16);
+        }
+    }
+    out
+}
+
+/// Final check of the profile a decoder found. `gray`: the pixels came from a one-channel image.
+pub fn settle(mut img: Image, gray: bool) -> Image {
+    let Some(icc) = img.icc.take() else { return img };
+    let space = Profile::new_icc(&icc).ok().map(|p| p.color_space());
+    if space == Some(ColorSpaceSignature::GrayData) && gray {
+        if let Some(rgb) = gray_to_srgb(&icc, &img.rgb) {
+            img.rgb = rgb;
+            img.note = Some("Photo: gray, from its gray profile".into());
+            return img;
+        }
+    } else if space == Some(ColorSpaceSignature::RgbData) && color::usable_source(&icc) {
+        img.icc = Some(icc);
+        return img;
+    }
+    img.note = Some(DAMAGED.into());
+    img
+}
+

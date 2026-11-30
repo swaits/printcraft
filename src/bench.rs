@@ -54,7 +54,7 @@ pub fn synthetic(w: usize, h: usize) -> Image {
             }
         }
     }
-    Image { w, h, rgb, icc: None }
+    Image { w, h, rgb, icc: None, note: None }
 }
 
 /// PNG bytes of `img` at 8 or 16 bit.
