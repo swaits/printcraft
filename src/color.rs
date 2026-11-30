@@ -14,8 +14,10 @@ type PrimXy = ((f64, f64), (f64, f64), (f64, f64));
 pub type Primaries = (PrimXy, (f64, f64));
 
 pub const REC709: Primaries = (((0.64, 0.33), (0.30, 0.60), (0.15, 0.06)), (0.3127, 0.3290));
+pub const ADOBE_RGB: Primaries = (((0.64, 0.33), (0.21, 0.71), (0.15, 0.06)), (0.3127, 0.3290));
+pub const BT2020: Primaries = (((0.708, 0.292), (0.170, 0.797), (0.131, 0.046)), (0.3127, 0.3290));
 pub const P3: Primaries = (((0.680, 0.320), (0.265, 0.690), (0.150, 0.060)), (0.3127, 0.3290));
-const PROPHOTO: Primaries = (((0.7347, 0.2653), (0.1596, 0.8404), (0.0366, 0.0001)), (0.3457, 0.3585));
+pub const PROPHOTO: Primaries = (((0.7347, 0.2653), (0.1596, 0.8404), (0.0366, 0.0001)), (0.3457, 0.3585));
 
 #[derive(Clone, Copy)]
 pub enum Curve {
@@ -66,6 +68,14 @@ fn load_or_srgb(ctx: &ThreadContext, icc: Option<&[u8]>) -> Prof {
     icc.filter(|d| is_rgb(d))
         .and_then(|d| Profile::new_icc_context(ctx, d).ok())
         .unwrap_or_else(|| Profile::new_srgb_context(ctx))
+}
+
+/// An RGB profile that parses and builds the source -> working-space transform (so loading can never fail later).
+pub fn usable_source(icc: &[u8]) -> bool {
+    let ctx = ThreadContext::new();
+    let Ok(p) = Profile::new_icc_context(&ctx, icc) else { return false };
+    p.color_space() == lcms2::ColorSpaceSignature::RgbData
+        && Transform::<[u16; 3], [f32; 3], ThreadContext>::new_flags_context(ctx.clone(), &p, PixelFormat::RGB_16, &working(&ctx), PixelFormat::RGB_FLT, Intent::RelativeColorimetric, Flags::default()).is_ok()
 }
 
 fn working(ctx: &ThreadContext) -> Prof {
