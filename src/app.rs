@@ -55,6 +55,8 @@ pub struct App {
     caps: Option<Result<Caps, String>>,
     media_idx: usize,
     size: Size,
+    /// Show the whole photo inside the print (white space) instead of cropping to fill; only matters when the shapes differ.
+    whole: bool,
     per_sheet: Option<usize>,
     border: Border,
     marks: Option<bool>,
@@ -157,7 +159,7 @@ impl App {
         let display_icc = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join(".config/printcraft/display.icc")).ok()).filter(|d| color::is_rgb(d));
         let mut app = App {
             tx, rx, accent, img: None, rot: 0, proxy: None, path: None, color_gen: 0, plan_dirty: false, disp_dirty: false, shown_proof: false, printers: vec![], searching: false, usb_hint: None, sel: None, caps: None, media_idx: 0,
-            size: Size::Full, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], profile: None, store: Store::load(&settings::default_path()), store_path: settings::default_path(), prefs_dirty: false, user_picked: false, calib_open: false, calib_edit: [0.0; 4], calib_bleed: settings::Calibration::BLEED_MM, shot_calib: std::env::var_os("PRINTCRAFT_SHOT_CALIB").is_some(), printer_icc: None, plan: None,
+            size: Size::Full, whole: false, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], profile: None, store: Store::load(&settings::default_path()), store_path: settings::default_path(), prefs_dirty: false, user_picked: false, calib_open: false, calib_edit: [0.0; 4], calib_bleed: settings::Calibration::BLEED_MM, shot_calib: std::env::var_os("PRINTCRAFT_SHOT_CALIB").is_some(), printer_icc: None, plan: None,
             soft_proof: false, display_icc, tex: None, busy: None, status: String::new(),
             usb_seen: 0,
             usb_poll: std::time::Instant::now(),
@@ -375,6 +377,7 @@ impl App {
         let e = self.store.printers.entry(k).or_default();
         e.paper = Some(m);
         e.size = Some(self.size.key());
+        e.fit = Some(if self.whole { "whole" } else { "fill" }.into());
         e.per_sheet = self.per_sheet;
         e.border = Some(self.border.key().into());
         e.marks = self.marks;
@@ -389,7 +392,8 @@ impl App {
         let loaded = by_size(c.ready).or(by_size(c.default_size));
         self.media_idx = loaded.or(remembered).or(Some(0)).unwrap_or(0);
         let same = remembered == Some(self.media_idx);
-        self.size = prefs.size.as_deref().and_then(Size::from_key).unwrap_or(Size::Full);
+        self.whole = prefs.fit.as_deref() == Some("whole");
+        self.size = prefs.size.as_deref().and_then(Size::from_key).unwrap_or_else(|| self.default_size());
         self.per_sheet = if same { prefs.per_sheet } else { None };
         self.border = prefs.border.as_deref().map(Border::from_key).unwrap_or_default();
         self.marks = prefs.marks;
@@ -400,12 +404,28 @@ impl App {
         self.apply_profile_for_paper(ctx);
     }
 
-    /// The print size must be one that still fits this paper and photo; otherwise Full page.
+    /// The print size must be one that still fits this paper and photo; otherwise the default for this paper.
     fn fix_size(&mut self) {
         if !self.avail().iter().any(|a| a.0 == self.size) {
-            self.size = Size::Full;
+            self.size = self.default_size();
             self.per_sheet = None;
         }
+    }
+
+    /// Largest standard photo size that fits the paper; the whole sheet when the paper is itself one.
+    fn default_size(&self) -> Size {
+        self.papers().map(|p| sheet::default_size(&p, self.dims().unwrap_or((2, 3)))).unwrap_or(Size::Full)
+    }
+
+    /// "Your photo is wider than this print." when the photo's shape differs from the print's.
+    fn shape_note(&self) -> Option<&'static str> {
+        let cell = self.plan_sheet()?.cells.first().map(|c| (c.w, c.h))?;
+        sheet::mismatch(self.dims()?, cell)
+    }
+
+    /// Whole photo is in effect: chosen, and the shapes differ.
+    fn show_whole(&self) -> bool {
+        self.whole && self.shape_note().is_some()
     }
 
     fn avail(&self) -> Vec<(Size, usize)> {
@@ -585,7 +605,7 @@ impl App {
     }
 
     fn px_sheet(&self, dpi: f64) -> Option<sheet::PxSheet> {
-        Some(sheet::to_px(&self.plan_sheet()?, dpi, self.dims()?, self.crop))
+        Some(sheet::to_px(&self.plan_sheet()?, dpi, self.dims()?, self.crop, self.show_whole()))
     }
 
     fn intent(&self) -> Intent {
@@ -634,7 +654,7 @@ impl App {
     fn preview_sheet(&self) -> Option<sheet::PxSheet> {
         let sh = self.plan_sheet()?;
         let full = (sh.sheet.0.max(sh.sheet.1) / 25.4 * self.dpi()).max(1.0);
-        Some(sheet::to_px(&sh, self.dpi() * PREVIEW_EDGE / full, self.dims()?, self.crop))
+        Some(sheet::to_px(&sh, self.dpi() * PREVIEW_EDGE / full, self.dims()?, self.crop, self.show_whole()))
     }
 
     // ---------------------------------------------------------------- UI
@@ -855,18 +875,32 @@ impl App {
         ui.label(RichText::new("Print size").strong());
         self.fix_size();
         let avail = self.avail();
-        let land = self.landscape();
-        let cur = avail.iter().find(|a| a.0 == self.size).map(|a| sheet::label(a.0, a.1, land)).unwrap_or_default();
+        let (papers, img) = (self.papers(), self.dims().unwrap_or((2, 3)));
+        let name = |s: Size, n: usize| papers.as_ref().map(|p| sheet::label(s, n, p, img)).unwrap_or_default();
+        let cur = avail.iter().find(|a| a.0 == self.size).map(|a| name(a.0, a.1)).unwrap_or_default();
         let before = self.size;
         egui::ComboBox::from_id_salt("size").width(SIDEBAR - 24.0).selected_text(cur).show_ui(ui, |ui| {
             for (s, n) in &avail {
-                ui.selectable_value(&mut self.size, *s, sheet::label(*s, *n, land));
+                ui.selectable_value(&mut self.size, *s, name(*s, *n));
             }
         });
         if self.size != before {
             self.per_sheet = None;
             self.prefs_dirty = true;
         }
+        // Fixed height whether or not the question shows, so the sidebar does not jump.
+        let note = self.shape_note();
+        ui.scope(|ui| {
+            ui.set_min_height(66.0);
+            if let Some(n) = note {
+                ui.label(n);
+                for (w, t) in [(false, "Crop to fill"), (true, "Show the whole photo")] {
+                    if ui.radio_value(&mut self.whole, w, t).changed() {
+                        self.prefs_dirty = true;
+                    }
+                }
+            }
+        });
         let max_n = self.plan_sheet().map(|s| s.max_n).unwrap_or(1);
         ui.horizontal(|ui| {
             ui.add_enabled_ui(max_n > 1, |ui| {
@@ -879,8 +913,12 @@ impl App {
                 ui.label(RichText::new(if max_n > 1 { format!("up to {max_n}") } else { "one print".into() }).weak());
             });
         });
+        let fill = self.size != Size::Original && !self.show_whole();
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(self.size != Size::Original, |ui| {
+            ui.scope(|ui| {
+                if !fill {
+                    ui.set_invisible();
+                }
                 ui.label("Zoom");
                 ui.add(egui::Slider::new(&mut self.crop.zoom, 1.0..=8.0).logarithmic(true).show_value(false));
                 if ui.button("Reset").clicked() {
@@ -1024,7 +1062,7 @@ impl App {
             }
         }
         let frames: Vec<egui::Rect> = px.frames.iter().map(|&(x, y, w, h)| to_screen(x, y, w, h)).collect();
-        let photo: Vec<egui::Rect> = px.cells.iter().map(|&(x, y, w, h)| to_screen(x, y, w, h)).collect();
+        let photo: Vec<egui::Rect> = px.photos.iter().map(|&(x, y, w, h)| to_screen(x, y, w, h)).collect();
         if let (Some(t), Some((iw, ih))) = (&self.tex, self.dims()) {
             // The photo is the cached display picture; crop, zoom and rotation are only texture coordinates.
             let sr = lay.src;
@@ -1059,7 +1097,7 @@ impl App {
         for f in &frames {
             p.rect_stroke(*f, 0.0, Stroke::new(if frames.len() > 1 { 1.0 } else { 2.0 }, self.accent), StrokeKind::Inside);
         }
-        let can_crop = self.size != Size::Original;
+        let can_crop = self.size != Size::Original && !self.show_whole();
         if can_crop && resp.dragged() {
             for f in &frames {
                 for k in 1..3 {
