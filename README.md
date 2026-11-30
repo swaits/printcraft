@@ -110,3 +110,5 @@ those pixels; printing still converts every pixel exactly (linear-light Lanczos,
 ## Contributing
 
 After cloning run `git config core.hooksPath scripts/hooks`: the pre-push hook runs `cargo test` and `scripts/check-latency.sh` (instruction-count limits on open, proxy, rotate and crop-frame in `benches/hot.rs`) and blocks the push if either fails.
+
+Screenshots are always rendered offscreen: `PRINTCRAFT_SCREENSHOT=out.png printcraft [photo]` runs the real UI without a window, display server or GPU (egui driven by hand, triangles rasterized on the CPU in `src/offscreen.rs`), so taking one can never open a window on anyone's screen and works with `WAYLAND_DISPLAY` and `DISPLAY` unset. `PRINTCRAFT_WINDOW=WxH` sets the logical size (default 1280x960), `PRINTCRAFT_SCALE` the pixels per point (default 1), `PRINTCRAFT_SHOT_EMPTY=1` shoots the no-photo state. It is a close approximation, not pixel-identical to the GPU renderer (hairline edges can show tiny gaps, and very thin glyphs such as a hyphen can drop out).

@@ -173,6 +173,16 @@ impl App {
         app
     }
 
+    /// Offscreen screenshots draw the frame themselves: turn off the window-screenshot path.
+    pub fn headless(&mut self) {
+        self.shot = None;
+    }
+
+    /// True once the photo (or, in the empty state, the printer) is loaded.
+    pub fn shot_ready(&self) -> bool {
+        (self.tex.is_some() || std::env::var_os("PRINTCRAFT_SHOT_EMPTY").is_some()) && self.caps_ref().is_some()
+    }
+
     fn refresh_printers(&mut self, ctx: &egui::Context) {
         self.searching = true;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());

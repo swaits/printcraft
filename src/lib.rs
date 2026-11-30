@@ -17,6 +17,7 @@ pub mod chart;
 pub mod settings;
 pub mod sheet;
 pub mod raster;
+pub mod offscreen;
 pub mod theme;
 #[cfg(test)]
 mod tests;
