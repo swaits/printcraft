@@ -1,4 +1,4 @@
-//! The look: a neutral "print studio" palette (no colour accent, so nothing tinted sits beside the photo), Inter for all
+//! The look: a neutral "print studio" palette (no color accent, so nothing tinted sits beside the photo), Inter for all
 //! text, and the few controls egui does not draw this way (segmented choice, switch, check box, slider, stepper, icons).
 //! Pure looks: every control here reports changes the same way egui's own widgets do.
 
@@ -31,7 +31,7 @@ pub const PRINT_BG: Color32 = grey(0xe6);
 pub const PRINT_FG: Color32 = grey(0x1e);
 pub const WELL: Color32 = grey(0x2d);
 pub const PAPER: Color32 = Color32::from_rgb(0xf4, 0xf4, 0xf2);
-/// Warnings and errors keep a muted colour of their own: they are information, not decoration.
+/// Warnings and errors keep a muted color of their own: they are information, not decoration.
 pub const WARN: Color32 = Color32::from_rgb(0xd8, 0xa8, 0x6a);
 pub const ERROR: Color32 = Color32::from_rgb(0xe0, 0x8a, 0x80);
 
@@ -54,7 +54,7 @@ pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
 }
 
-/// Fonts, colours and spacing for the whole app.
+/// Fonts, colors and spacing for the whole app.
 pub fn install(ctx: &egui::Context) {
     let mut f = egui::FontDefinitions::default();
     f.font_data.insert("inter".into(), Arc::new(egui::FontData::from_static(INTER)));

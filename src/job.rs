@@ -35,7 +35,7 @@ pub fn follow(printer_uri: &str, id: i32, mut report: impl FnMut(String)) {
     }
 }
 
-/// What the owner chose in the sidebar that shapes the sheet (everything except printer, paper and colour).
+/// What the owner chose in the sidebar that shapes the sheet (everything except printer, paper and color).
 #[derive(Clone, Copy, Debug)]
 pub struct Choices {
     pub size: crate::sheet::Size,
@@ -87,7 +87,7 @@ pub fn landscape(px: &crate::sheet::PxSheet) -> bool {
     px.layout.page_px.0 > px.layout.page_px.1
 }
 
-/// Render the page the Print button sends: the photo turned `rot` quarter turns, colour converted, resampled and
+/// Render the page the Print button sends: the photo turned `rot` quarter turns, color converted, resampled and
 /// composed into every cell (RGB8 at `px.layout.page_px`, still in the layout's orientation).
 pub fn render(img: &crate::imgio::Image, rot: u8, px: &crate::sheet::PxSheet, icc: Option<&[u8]>, intent: lcms2::Intent) -> Result<Vec<u8>, String> {
     let mut turned;

@@ -115,7 +115,7 @@ pub fn screenshot(path: &str, arg: Option<std::path::PathBuf>) -> Result<(), Str
             settled += 1;
         }
         if settled >= 30 || start.elapsed() > Duration::from_secs(60) {
-            // Start from the window's clear colour, as a GPU frame does, so anti-aliased panel edges blend with it.
+            // Start from the window's clear color, as a GPU frame does, so anti-aliased panel edges blend with it.
             let bg = ctx.global_style().visuals.panel_fill;
             img.iter_mut().for_each(|p| *p = [bg.r() as f32, bg.g() as f32, bg.b() as f32, 255.0]);
             let prims = ctx.tessellate(out.shapes, ppp);

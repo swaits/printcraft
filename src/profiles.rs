@@ -1,4 +1,4 @@
-//! Printer colour profiles the user adds: checked, then copied into the profile folder.
+//! Printer color profiles the user adds: checked, then copied into the profile folder.
 
 use crate::color;
 use lcms2::{ColorSpaceSignature, Profile, ProfileClassSignature};
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// Plain-words reason a file cannot be used, or Ok.
 pub fn validate(data: &[u8]) -> Result<(), String> {
-    let p = Profile::new_icc(data).map_err(|_| "That file is not a colour profile (ICC) that PrintCraft can read.".to_string())?;
+    let p = Profile::new_icc(data).map_err(|_| "That file is not a color profile (ICC) that PrintCraft can read.".to_string())?;
     if p.color_space() != ColorSpaceSignature::RgbData {
         return Err("That profile is not an RGB profile. PrintCraft needs the RGB profile made for your printer and paper.".into());
     }
@@ -47,7 +47,7 @@ mod tests {
         let srgb = color::rgb_profile_bytes(color::REC709, color::Curve::Srgb).unwrap();
         let e = validate(&srgb).unwrap_err();
         assert!(e.contains("not a printer profile"), "{e}");
-        assert!(validate(b"not a profile").unwrap_err().contains("not a colour profile"));
+        assert!(validate(b"not a profile").unwrap_err().contains("not a color profile"));
         let dir = std::env::temp_dir().join(format!("pc-prof-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("screen.icc");

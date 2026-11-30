@@ -35,7 +35,7 @@ impl Tm {
     }
 }
 
-/// Synthetic photo: smooth gradients plus a chart of colour patches and fine lines.
+/// Synthetic photo: smooth gradients plus a chart of color patches and fine lines.
 pub fn synthetic(w: usize, h: usize) -> Image {
     let mut rgb = vec![0u16; w * h * 3];
     for y in 0..h {

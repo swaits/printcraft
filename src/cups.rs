@@ -359,7 +359,7 @@ pub fn job_attributes(j: &Job) -> Result<Vec<IppAttribute>, String> {
 }
 
 /// A driver queue (Gutenprint): the PPD size name as `media`, the borderless switch as a PPD option, and nothing the
-/// driver would scale, rotate or recolour.
+/// driver would scale, rotate or recolor.
 fn canvas_job_attributes(j: &Job, mut v: Vec<IppAttribute>) -> Result<Vec<IppAttribute>, String> {
     let kw = |s: &str| IppValue::new_keyword(s).map_err(|e| e.to_string());
     v.push(attr("media", IppValue::new_name_without_language(j.media.name.as_str()).map_err(|e| e.to_string())?)?); // a PPD size name

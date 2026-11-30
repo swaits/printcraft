@@ -29,7 +29,7 @@ and print it with careful color management. No printer driver packages are neede
 - Cut marks: short corner lines (3 mm, 0.25 mm wide) in the gaps outside each print's corners. On by default when there is more
   than one print and room for them (a gap of at least 3 mm); never on the outer 2 mm of the sheet; one toggle.
 - Remembers per printer (by its uuid) in `~/.config/printcraft/printers.toml`: paper, print size, per-sheet count, border, cut
-  marks, the colour profile per paper (and per paper type when the printer reports one), and the last printer. Not remembered:
+  marks, the color profile per paper (and per paper type when the printer reports one), and the last printer. Not remembered:
   crop, zoom, rotation, copies. A different loaded paper wins; the size falls back to Full page if it no longer fits.
   Warns under 200 ppi.
 - After Print the job is followed (Get-Job-Attributes every 2 s) and the status line shows its real state: Printing…, Printed,
@@ -67,7 +67,7 @@ Printer profiles must be RGB output profiles (with PCS-to-device tables) describ
 
 ## Printer profiles
 
-Choose a profile in the Profile control by its own name (its ICC description), or "None (printer's own colour)". "Add profile…"
+Choose a profile in the Profile control by its own name (its ICC description), or "None (printer's own color)". "Add profile…"
 checks a `.icc`/`.icm` file (it must be an RGB printer profile; otherwise a plain message says why) and copies it to
 `~/.local/share/printcraft/profiles/`. The choice is remembered per printer and paper. The first time, a profile whose file name
 matches the printer's queue name or make-and-model (for example `Canon_SELPHY_CP1500.icc`) is used as the default.
@@ -76,8 +76,8 @@ matches the printer's queue name or make-and-model (for example `Canon_SELPHY_CP
 
 `printcraft photo.jpg`, drag and drop, or the Open button.
 
-The window uses its own neutral greys (a mid-grey surround, a dark grey sidebar, no accent colour) and no longer
-follows the desktop (Omarchy) theme: a tinted surround shifts how the colours of a photo are judged. All text is set
+The window uses its own neutral greys (a mid-grey surround, a dark grey sidebar, no accent color) and no longer
+follows the desktop (Omarchy) theme: a tinted surround shifts how the colors of a photo are judged. All text is set
 in Inter (Regular and SemiBold), bundled in `assets/fonts/` under the SIL Open Font License (`assets/fonts/OFL.txt`).
 
 ## USB printers
@@ -107,7 +107,7 @@ against CUPS's `ippeveprinter` when it is installed.
 EXIF orientation is not applied. Gray ICC profiles and CMYK files are not supported. Printing to a CUPS queue
 (rather than straight to the printer) is implemented but has only been tested against `ippeveprinter`.
 
-Preview speed: the preview proxy is built by averaging the photo down to about the canvas size first and colour-converting only
+Preview speed: the preview proxy is built by averaging the photo down to about the canvas size first and color-converting only
 those pixels; printing still converts every pixel exactly (linear-light Lanczos, error-diffusion dither).
 
 ## Contributing

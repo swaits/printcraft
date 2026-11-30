@@ -162,7 +162,7 @@ fn bands(n: usize) -> usize {
 }
 
 /// Same result as [`resample`] (bit for bit), with both passes spread over all cores. `make_rows` is called once
-/// per band of rows, so each task gets its own colour transform.
+/// per band of rows, so each task gets its own color transform.
 pub fn resample_par(make_rows: &RowMaker, sw: usize, sh: usize, src: Rect, dw: usize, dh: usize) -> Result<Vec<f32>, String> {
     let (wx, wy) = (weights(src.x, src.w, dw, sw), weights(src.y, src.h, dh, sh));
     let (y0, y1) = row_span(&wy);
@@ -224,7 +224,7 @@ fn bytemuck_cast_mut<T, const N: usize>(s: &mut [T]) -> &mut [[T; N]] {
 
 impl Proxy {
     /// Preview/gamut proxy: box-average the source down to about the canvas size first (display only, in source
-    /// code values), then colour-transform only those few pixels. The print path never uses this.
+    /// code values), then color-transform only those few pixels. The print path never uses this.
     pub fn new(img: &Image) -> Result<Proxy, String> {
         let s = (PROXY_EDGE as f64 / img.w.max(img.h) as f64).min(1.0);
         let (w, h) = (((img.w as f64 * s).round() as usize).max(1), ((img.h as f64 * s).round() as usize).max(1));

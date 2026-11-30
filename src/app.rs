@@ -23,7 +23,7 @@ enum Msg {
     Printers(Vec<Printer>),
     Caps(String, Result<Caps, String>),
     Loaded(Result<Loaded, String>),
-    /// Result of a colour job: the gamut plan and/or a new display picture (dropped when superseded).
+    /// Result of a color job: the gamut plan and/or a new display picture (dropped when superseded).
     Color { seq: u64, plan: Option<Plan>, disp: Option<(Arc<Display>, bool)> },
     Printed(Result<(i32, f64), String>, String),
     /// Live wording for the submitted job (id, text).
@@ -62,7 +62,7 @@ pub struct App {
     crop: Crop,
     profiles: Vec<(String, PathBuf)>,
     prof_desc: Vec<String>,
-    /// Index into `profiles`; `None` is the printer's own colour.
+    /// Index into `profiles`; `None` is the printer's own color.
     profile: Option<usize>,
     store: Store,
     store_path: PathBuf,
@@ -225,7 +225,7 @@ impl App {
             let r = imgio::load(&path).and_then(|i| {
                 t.lap("  decode");
                 let p = Proxy::new(&i)?;
-                t.lap("  proxy (colour convert + resample)");
+                t.lap("  proxy (color convert + resample)");
                 let d = color::render_display(&p, dicc.as_deref(), None)?;
                 t.lap("  display picture");
                 Ok((Arc::new(i), Arc::new(p), Arc::new(d), path))
@@ -259,7 +259,7 @@ impl App {
         let (icc, dicc, old) = (self.printer_icc.as_ref().map(|(_, d)| d.clone()), self.display_icc.clone(), self.plan.clone());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let t = Tm::start("colour job");
+            let t = Tm::start("color job");
             let plan = do_plan.then(|| color::plan(&proxy, icc.as_deref()));
             t.lap("  plan (gamut check)");
             let intent = plan.as_ref().or(old.as_ref()).map(|p| p.intent).unwrap_or(Intent::RelativeColorimetric);
@@ -626,7 +626,7 @@ impl App {
             let started = std::time::Instant::now();
             let r = job::render(&img, rot, &px, icc.as_deref(), intent)
                 .and_then(|page| {
-                    t.lap("  render page (rotate, colour, resample, dither, compose)");
+                    t.lap("  render page (rotate, color, resample, dither, compose)");
                     let r = job::submit(&page, lay.page_px.0, lay.page_px.1, landscape, dpi, &pr.uri, &caps, &media, borderless, copies, format, &name);
                     t.lap("  encode document and send");
                     r
@@ -1012,8 +1012,8 @@ impl App {
     }
 
     fn section_color(&mut self, ui: &mut egui::Ui) {
-        Self::group(ui, "Colour", "", style::LABEL);
-        let none = "None (printer's own colour)";
+        Self::group(ui, "Color", "", style::LABEL);
+        let none = "None (printer's own color)";
         let sel_name = self.profile.and_then(|i| self.prof_desc.get(i).cloned()).unwrap_or_else(|| none.into());
         let mut pick: Option<Option<usize>> = None;
         let mut add = false;
@@ -1040,7 +1040,7 @@ impl App {
         if add {
             let (tx, c2) = (self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let r = match rfd::FileDialog::new().add_filter("Colour profiles", &["icc", "icm"]).pick_file() {
+                let r = match rfd::FileDialog::new().add_filter("Color profiles", &["icc", "icm"]).pick_file() {
                     Some(f) => profiles::add(&f, &profile_dir()),
                     None => Err(String::new()),
                 };
