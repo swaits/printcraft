@@ -1,0 +1,147 @@
+//! Printer discovery without admin setup: mDNS/DNS-SD plus a USB (IPP-over-USB) sysfs probe.
+
+use crate::cups::Printer;
+use mdns_sd::{ServiceDaemon, ServiceEvent};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub fn norm_uuid(s: &str) -> String {
+    s.trim().trim_start_matches("urn:uuid:").to_lowercase()
+}
+
+/// Browse `_ipp._tcp` for `wait`. (`_ipps._tcp` printers also advertise `_ipp`; TLS is not built in.)
+pub fn browse_mdns(wait: Duration) -> Vec<Printer> {
+    let Ok(daemon) = ServiceDaemon::new() else { return vec![] };
+    let Ok(rx) = daemon.browse("_ipp._tcp.local.") else { return vec![] };
+    let end = Instant::now() + wait;
+    let mut found: Vec<Printer> = Vec::new();
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        let Ok(ServiceEvent::ServiceResolved(info)) = rx.recv_timeout(left) else { continue };
+        let rp = info.get_property_val_str("rp").unwrap_or("ipp/print").trim_start_matches('/').to_string();
+        let uuid = info.get_property_val_str("UUID").map(norm_uuid);
+        let mut addrs: Vec<IpAddr> = info.get_addresses().iter().copied().filter(IpAddr::is_ipv4).collect();
+        addrs.sort_by_key(|a| !a.is_loopback());
+        let Some(addr) = addrs.first() else { continue };
+        let name = info.get_fullname().split("._ipp").next().unwrap_or("Printer").to_string();
+        let p = Printer {
+            name,
+            uri: format!("http://{}:{}/{}", addr, info.get_port(), rp),
+            make_model: info.get_property_val_str("ty").unwrap_or_default().to_string(),
+            uuid,
+            cups_queue: false,
+        };
+        if !found.iter().any(|f| (f.uuid.is_some() && f.uuid == p.uuid) || f.uri == p.uri) {
+            found.push(p);
+        }
+    }
+    let _ = daemon.shutdown();
+    found
+}
+
+/// CUPS queues first; discovered printers only when no queue has the same printer-uuid.
+pub fn merge(queues: Vec<Printer>, found: Vec<Printer>) -> Vec<Printer> {
+    let mut all = queues;
+    for f in found {
+        let dup = all.iter().any(|q| match (&q.uuid, &f.uuid) {
+            (Some(a), Some(b)) => norm_uuid(a) == norm_uuid(b),
+            _ => false,
+        });
+        if !dup {
+            all.push(f);
+        }
+    }
+    all
+}
+
+#[derive(Debug, PartialEq)]
+pub struct UsbIpp {
+    pub product: String,
+}
+
+fn read(p: &Path) -> Option<String> {
+    std::fs::read_to_string(p).ok().map(|s| s.trim().to_string())
+}
+
+/// USB devices exposing an IPP-over-USB interface (class 7, subclass 1, protocol 4).
+pub fn usb_ipp_devices(sysfs: &Path) -> Vec<UsbIpp> {
+    let Ok(rd) = std::fs::read_dir(sysfs) else { return vec![] };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some((dev, _)) = name.split_once(':') else { continue };
+        let p = e.path();
+        if read(&p.join("bInterfaceClass")).as_deref() == Some("07")
+            && read(&p.join("bInterfaceSubClass")).as_deref() == Some("01")
+            && read(&p.join("bInterfaceProtocol")).as_deref() == Some("04")
+        {
+            let d = sysfs.join(dev);
+            let product = read(&d.join("product")).or_else(|| read(&d.join("manufacturer"))).unwrap_or_else(|| "A USB printer".into());
+            out.push(UsbIpp { product });
+        }
+    }
+    out.sort_by(|a, b| a.product.cmp(&b.product));
+    out.dedup_by(|a, b| a.product == b.product);
+    out
+}
+
+pub fn default_sysfs() -> PathBuf {
+    PathBuf::from("/sys/bus/usb/devices")
+}
+
+/// Banner text for USB IPP devices that have no loopback IPP endpoint (ipp-usb serves 127.0.0.1:60000+).
+pub fn usb_hint(usb: &[UsbIpp], printers: &[Printer]) -> Option<String> {
+    let loopback = printers.iter().filter(|p| p.uri.contains("://127.0.0.1:") || p.uri.contains("://localhost:") && !p.cups_queue).count();
+    if usb.len() <= loopback {
+        return None;
+    }
+    let names = usb.iter().map(|u| u.product.as_str()).collect::<Vec<_>>().join(", ");
+    Some(format!(
+        "{names} is plugged in by USB. To print over USB this computer needs ipp-usb: Arch `sudo pacman -S ipp-usb` \u{b7} Debian/Ubuntu `sudo apt install ipp-usb` \u{b7} Fedora `sudo dnf install ipp-usb`. Then unplug and replug the printer."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(p: &Path, s: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    }
+
+    #[test]
+    fn finds_ipp_over_usb_interface_in_sysfs_fixture() {
+        let root = std::env::temp_dir().join(format!("pc-sysfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        w(&root.join("1-2/product"), "SELPHY CP1500\n");
+        for (i, (c, s, p)) in [("07", "01", "04"), ("07", "01", "02")].iter().enumerate() {
+            let d = root.join(format!("1-2:1.{i}"));
+            w(&d.join("bInterfaceClass"), &format!("{c}\n"));
+            w(&d.join("bInterfaceSubClass"), &format!("{s}\n"));
+            w(&d.join("bInterfaceProtocol"), &format!("{p}\n"));
+        }
+        // a keyboard
+        w(&root.join("1-3/product"), "Keyboard");
+        w(&root.join("1-3:1.0/bInterfaceClass"), "03\n");
+        w(&root.join("1-3:1.0/bInterfaceSubClass"), "01\n");
+        w(&root.join("1-3:1.0/bInterfaceProtocol"), "01\n");
+        let found = usb_ipp_devices(&root);
+        assert_eq!(found, vec![UsbIpp { product: "SELPHY CP1500".into() }]);
+        let hint = usb_hint(&found, &[]).unwrap();
+        assert!(hint.starts_with("SELPHY CP1500 is plugged in by USB."));
+        assert!(hint.contains("sudo pacman -S ipp-usb"));
+        let lo = Printer { uri: "http://127.0.0.1:60000/ipp/print".into(), ..Default::default() };
+        assert!(usb_hint(&found, &[lo]).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dedup_by_uuid() {
+        let q = Printer { name: "q".into(), uuid: Some("urn:uuid:ABC".into()), cups_queue: true, ..Default::default() };
+        let m = Printer { name: "m".into(), uuid: Some("abc".into()), ..Default::default() };
+        let n = Printer { name: "n".into(), uuid: Some("zzz".into()), ..Default::default() };
+        let r = merge(vec![q], vec![m, n]);
+        assert_eq!(r.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["q", "n"]);
+    }
+}

@@ -1,0 +1,331 @@
+//! Color pipeline: embedded profile -> linear working space (resample here) -> printer/sRGB -> dither.
+
+use crate::imgio::Image;
+use crate::layout::{Layout, Rect};
+use lcms2::{CIExyY, CIExyYTRIPLE, Flags, Intent, PixelFormat, Profile, ThreadContext, ToneCurve, Transform};
+
+/// Share of out-of-gamut pixels above which perceptual replaces relative colorimetric.
+pub const OOG_THRESHOLD: f64 = 0.05;
+const PROXY_EDGE: usize = 1600;
+
+type Prof = Profile<ThreadContext>;
+type PrimXy = ((f64, f64), (f64, f64), (f64, f64));
+pub type Primaries = (PrimXy, (f64, f64));
+
+pub const REC709: Primaries = (((0.64, 0.33), (0.30, 0.60), (0.15, 0.06)), (0.3127, 0.3290));
+pub const P3: Primaries = (((0.680, 0.320), (0.265, 0.690), (0.150, 0.060)), (0.3127, 0.3290));
+const PROPHOTO: Primaries = (((0.7347, 0.2653), (0.1596, 0.8404), (0.0366, 0.0001)), (0.3457, 0.3585));
+
+#[derive(Clone, Copy)]
+pub enum Curve {
+    Srgb,
+    Gamma(f64),
+    Linear,
+}
+
+fn tone(c: Curve) -> Option<ToneCurve> {
+    match c {
+        Curve::Linear => Some(ToneCurve::new(1.0)),
+        Curve::Gamma(g) => Some(ToneCurve::new(g)),
+        // IEC 61966-2.1 parametric type 4
+        Curve::Srgb => ToneCurve::new_parametric(4, &[2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045]).ok(),
+    }
+}
+
+fn rgb_profile(ctx: &ThreadContext, p: Primaries, c: Curve) -> Option<Prof> {
+    let ((r, g, b), w) = p;
+    let xy = |v: (f64, f64)| CIExyY { x: v.0, y: v.1, Y: 1.0 };
+    let prim = CIExyYTRIPLE { Red: xy(r), Green: xy(g), Blue: xy(b) };
+    let t = tone(c)?;
+    Profile::new_rgb_context(ctx, &xy(w), &prim, &[&t, &t, &t]).ok()
+}
+
+pub fn rgb_profile_bytes(p: Primaries, c: Curve) -> Option<Vec<u8>> {
+    rgb_profile(&ThreadContext::new(), p, c)?.icc().ok()
+}
+
+/// Display name of an ICC profile, if it has one.
+pub fn profile_description(icc: &[u8]) -> Option<String> {
+    let p = Profile::new_icc(icc).ok()?;
+    p.info(lcms2::InfoType::Description, lcms2::Locale::none())
+}
+
+pub fn is_rgb(icc: &[u8]) -> bool {
+    Profile::new_icc(icc).is_ok_and(|p| p.color_space() == lcms2::ColorSpaceSignature::RgbData)
+}
+
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub intent: Intent,
+    pub driver_color: bool,
+    pub reason: String,
+}
+
+fn load_or_srgb(ctx: &ThreadContext, icc: Option<&[u8]>) -> Prof {
+    icc.filter(|d| is_rgb(d))
+        .and_then(|d| Profile::new_icc_context(ctx, d).ok())
+        .unwrap_or_else(|| Profile::new_srgb_context(ctx))
+}
+
+fn working(ctx: &ThreadContext) -> Prof {
+    rgb_profile(ctx, PROPHOTO, Curve::Linear).expect("working profile")
+}
+
+// ---------------------------------------------------------------- resampling
+
+fn lanczos3(x: f64) -> f64 {
+    if x.abs() >= 3.0 {
+        0.0
+    } else if x.abs() < 1e-9 {
+        1.0
+    } else {
+        let px = std::f64::consts::PI * x;
+        3.0 * px.sin() * (px / 3.0).sin() / (px * px)
+    }
+}
+
+/// For each output index: first source index and normalized weights.
+fn weights(start: f64, len: f64, dst: usize, src: usize) -> Vec<(usize, Vec<f32>)> {
+    let scale = len / dst as f64;
+    let f = scale.max(1.0);
+    (0..dst)
+        .map(|d| {
+            let c = start + (d as f64 + 0.5) * scale;
+            let lo = ((c - 3.0 * f - 0.5).ceil().max(0.0)) as usize;
+            let hi = (((c + 3.0 * f - 0.5).floor()) as isize).min(src as isize - 1).max(lo as isize) as usize;
+            let mut w: Vec<f64> = (lo..=hi).map(|i| lanczos3((i as f64 + 0.5 - c) / f)).collect();
+            let s: f64 = w.iter().sum();
+            if s.abs() < 1e-12 {
+                w = vec![0.0; w.len()];
+                w[(c as usize).saturating_sub(lo).min(hi - lo)] = 1.0;
+            } else {
+                w.iter_mut().for_each(|v| *v /= s);
+            }
+            (lo, w.into_iter().map(|v| v as f32).collect())
+        })
+        .collect()
+}
+
+/// Lanczos3 resample of region `src` of a linear-light RGB f32 image supplied row by row.
+pub fn resample(get_row: &mut dyn FnMut(usize, &mut [f32]), sw: usize, sh: usize, src: Rect, dw: usize, dh: usize) -> Vec<f32> {
+    let (wx, wy) = (weights(src.x, src.w, dw, sw), weights(src.y, src.h, dh, sh));
+    let y0 = wy.iter().map(|(lo, _)| *lo).min().unwrap_or(0);
+    let y1 = wy.iter().map(|(lo, w)| lo + w.len()).max().unwrap_or(0);
+    let mut mid = vec![0f32; (y1 - y0) * dw * 3];
+    let mut row = vec![0f32; sw * 3];
+    for y in y0..y1 {
+        get_row(y, &mut row);
+        let o = &mut mid[(y - y0) * dw * 3..][..dw * 3];
+        for (x, (lo, w)) in wx.iter().enumerate() {
+            let mut acc = [0f32; 3];
+            for (k, wk) in w.iter().enumerate() {
+                let p = &row[(lo + k) * 3..][..3];
+                acc[0] += p[0] * wk;
+                acc[1] += p[1] * wk;
+                acc[2] += p[2] * wk;
+            }
+            o[x * 3..x * 3 + 3].copy_from_slice(&acc);
+        }
+    }
+    let mut out = vec![0f32; dw * dh * 3];
+    for (y, (lo, w)) in wy.iter().enumerate() {
+        let o = &mut out[y * dw * 3..][..dw * 3];
+        for (k, wk) in w.iter().enumerate() {
+            let r = &mid[(lo + k - y0) * dw * 3..][..dw * 3];
+            for (a, b) in o.iter_mut().zip(r) {
+                *a += b * wk;
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ pipeline
+
+/// Image downsampled in linear working space, for previews and the gamut check.
+pub struct Proxy {
+    pub w: usize,
+    pub h: usize,
+    pub data: Vec<f32>,
+    pub scale: f64,
+}
+
+fn source_rows<'a>(img: &'a Image, ctx: &ThreadContext) -> Result<impl FnMut(usize, &mut [f32]) + 'a, String> {
+    let src = load_or_srgb(ctx, img.icc.as_deref());
+    let tr: Transform<[u16; 3], [f32; 3], ThreadContext> =
+        Transform::new_flags_context(ctx.clone(), &src, PixelFormat::RGB_16, &working(ctx), PixelFormat::RGB_FLT, Intent::RelativeColorimetric, Flags::default())
+            .map_err(|e| e.to_string())?;
+    let w = img.w;
+    Ok(move |y: usize, out: &mut [f32]| {
+        let inp: &[[u16; 3]] = bytemuck_cast(&img.rgb[y * w * 3..(y + 1) * w * 3]);
+        let out: &mut [[f32; 3]] = bytemuck_cast_mut(out);
+        tr.transform_pixels(inp, out);
+    })
+}
+
+fn bytemuck_cast<T, const N: usize>(s: &[T]) -> &[[T; N]] {
+    assert!(s.len().is_multiple_of(N));
+    // SAFETY: [T; N] has the same layout as N consecutive T.
+    unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), s.len() / N) }
+}
+
+fn bytemuck_cast_mut<T, const N: usize>(s: &mut [T]) -> &mut [[T; N]] {
+    assert!(s.len().is_multiple_of(N));
+    // SAFETY: as above.
+    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast(), s.len() / N) }
+}
+
+impl Proxy {
+    pub fn new(img: &Image) -> Result<Proxy, String> {
+        let ctx = ThreadContext::new();
+        let s = (PROXY_EDGE as f64 / img.w.max(img.h) as f64).min(1.0);
+        let (w, h) = (((img.w as f64 * s).round() as usize).max(1), ((img.h as f64 * s).round() as usize).max(1));
+        let mut rows = source_rows(img, &ctx)?;
+        let full = Rect { x: 0.0, y: 0.0, w: img.w as f64, h: img.h as f64 };
+        Ok(Proxy { w, h, data: resample(&mut rows, img.w, img.h, full, w, h), scale: w as f64 / img.w as f64 })
+    }
+}
+
+/// Choose the rendering intent from the out-of-gamut share of the image against the printer profile.
+pub fn plan(proxy: &Proxy, printer: Option<&[u8]>) -> Plan {
+    let Some(icc) = printer.filter(|d| is_rgb(d)) else {
+        return Plan { intent: Intent::RelativeColorimetric, driver_color: true, reason: "Driver color (no printer profile)".into() };
+    };
+    let share = oog_share(proxy, icc).unwrap_or(0.0);
+    let (intent, reason) = if share > OOG_THRESHOLD {
+        (Intent::Perceptual, format!("{:.1}% of pixels outside printer gamut (> {:.0}%): perceptual", share * 100.0, OOG_THRESHOLD * 100.0))
+    } else {
+        (Intent::RelativeColorimetric, format!("{:.1}% of pixels outside printer gamut: relative colorimetric + black point compensation", share * 100.0))
+    };
+    Plan { intent, driver_color: false, reason }
+}
+
+/// lcms default out-of-gamut alarm code (0x7F00 on each channel).
+const ALARM: [u16; 3] = [0x7F00; 3];
+
+pub fn oog_share(proxy: &Proxy, printer_icc: &[u8]) -> Result<f64, String> {
+    // lcms evaluates gamut checks only on integer pipelines, so feed it 16-bit ProPhoto (gamma 1.8) pixels.
+    let ctx = ThreadContext::new();
+    let enc = rgb_profile(&ctx, PROPHOTO, Curve::Gamma(1.8)).ok_or("profile")?;
+    let to16: Transform<[f32; 3], [u16; 3], ThreadContext> =
+        Transform::new_flags_context(ctx.clone(), &working(&ctx), PixelFormat::RGB_FLT, &enc, PixelFormat::RGB_16, Intent::RelativeColorimetric, Flags::default()).map_err(|e| e.to_string())?;
+    let all: &[[f32; 3]] = bytemuck_cast(&proxy.data);
+    let step = (all.len() / 200_000).max(1);
+    let sample: Vec<[f32; 3]> = all.iter().step_by(step).copied().collect();
+    let mut px16 = vec![[0u16; 3]; sample.len()];
+    to16.transform_pixels(&sample, &mut px16);
+    let printer = load_or_srgb(&ctx, Some(printer_icc));
+    let tr: Transform<[u16; 3], [u16; 3], ThreadContext> = Transform::new_proofing_context(
+        ctx.clone(),
+        &enc,
+        PixelFormat::RGB_16,
+        &Profile::new_srgb_context(&ctx),
+        PixelFormat::RGB_16,
+        &printer,
+        Intent::RelativeColorimetric,
+        Intent::RelativeColorimetric,
+        Flags::GAMUT_CHECK | Flags::SOFT_PROOFING | Flags::BLACKPOINT_COMPENSATION,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut out = vec![[0u16; 3]; px16.len()];
+    tr.transform_pixels(&px16, &mut out);
+    let n = out.iter().filter(|p| **p == ALARM).count();
+    Ok(n as f64 / out.len() as f64)
+}
+
+/// Floyd-Steinberg (serpentine) quantization of 0..1 floats to 8 bit.
+pub fn dither_u8(data: &[f32], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; data.len()];
+    let mut err = vec![0f32; (w + 2) * 3 * 2];
+    let stride = (w + 2) * 3;
+    for y in 0..h {
+        let (cur, next) = if y % 2 == 0 { (0, 1) } else { (1, 0) };
+        let (cur_o, next_o) = (cur * stride, next * stride);
+        err[next_o..next_o + stride].fill(0.0);
+        let ltr = y % 2 == 0;
+        for i in 0..w {
+            let x = if ltr { i } else { w - 1 - i };
+            let dir: isize = if ltr { 1 } else { -1 };
+            for c in 0..3 {
+                let e_idx = (x + 1) * 3 + c;
+                let v = data[(y * w + x) * 3 + c] * 255.0 + err[cur_o + e_idx];
+                let q = v.round().clamp(0.0, 255.0);
+                out[(y * w + x) * 3 + c] = q as u8;
+                let e = v - q;
+                let at = |o: usize, dx: isize| (o as isize + ((x as isize + 1 + dx) * 3) + c as isize) as usize;
+                err[at(cur_o, dir)] += e * 7.0 / 16.0;
+                err[at(next_o, -dir)] += e * 3.0 / 16.0;
+                err[at(next_o, 0)] += e * 5.0 / 16.0;
+                err[at(next_o, dir)] += e * 1.0 / 16.0;
+            }
+        }
+    }
+    out
+}
+
+/// Render the final page: RGB8, sRGB-declared, exactly `layout.page_px`, paper white outside the image.
+pub fn render_page(img: &Image, lay: &Layout, printer: Option<&[u8]>, intent: Intent) -> Result<Vec<u8>, String> {
+    let ctx = ThreadContext::new();
+    let mut rows = source_rows(img, &ctx)?;
+    let (dx, dy, dw, dh) = lay.dest;
+    let lin = resample(&mut rows, img.w, img.h, lay.src, dw, dh);
+    let dev = to_device(&ctx, &lin, printer, intent)?;
+    let dev8 = dither_u8(&dev, dw, dh);
+    let (pw, ph) = lay.page_px;
+    let mut page = vec![255u8; pw * ph * 3];
+    for y in 0..dh {
+        page[((dy + y) * pw + dx) * 3..][..dw * 3].copy_from_slice(&dev8[y * dw * 3..][..dw * 3]);
+    }
+    Ok(page)
+}
+
+fn to_device(ctx: &ThreadContext, lin: &[f32], printer: Option<&[u8]>, intent: Intent) -> Result<Vec<f32>, String> {
+    let (prof, intent) = match printer.filter(|d| is_rgb(d)) {
+        Some(d) => (load_or_srgb(ctx, Some(d)), intent),
+        None => (Profile::new_srgb_context(ctx), Intent::RelativeColorimetric),
+    };
+    let tr: Transform<[f32; 3], [u16; 3], ThreadContext> =
+        Transform::new_flags_context(ctx.clone(), &working(ctx), PixelFormat::RGB_FLT, &prof, PixelFormat::RGB_16, intent, Flags::BLACKPOINT_COMPENSATION)
+            .map_err(|e| e.to_string())?;
+    let mut out = vec![[0u16; 3]; lin.len() / 3];
+    tr.transform_pixels(bytemuck_cast(lin), &mut out);
+    Ok(out.iter().flatten().map(|&v| v as f32 / 65535.0).collect())
+}
+
+/// Fast preview of the page as RGBA8 from the proxy, optionally soft-proofed through the printer profile.
+pub fn render_preview(proxy: &Proxy, img_size: (usize, usize), lay: &Layout, display_icc: Option<&[u8]>, proof: Option<(&[u8], Intent)>) -> Result<Vec<u8>, String> {
+    let ctx = ThreadContext::new();
+    let (dx, dy, dw, dh) = lay.dest;
+    let s = proxy.scale;
+    let _ = img_size;
+    let src = Rect { x: lay.src.x * s, y: lay.src.y * s, w: lay.src.w * s, h: lay.src.h * s };
+    let mut rows = |y: usize, out: &mut [f32]| out.copy_from_slice(&proxy.data[y * proxy.w * 3..(y + 1) * proxy.w * 3]);
+    let lin = resample(&mut rows, proxy.w, proxy.h, src, dw, dh);
+    let display = load_or_srgb(&ctx, display_icc);
+    let tr: Transform<[f32; 3], [u8; 3], ThreadContext> = match proof.filter(|(d, _)| is_rgb(d)) {
+        Some((icc, intent)) => Transform::new_proofing_context(
+            ctx.clone(),
+            &working(&ctx),
+            PixelFormat::RGB_FLT,
+            &display,
+            PixelFormat::RGB_8,
+            &load_or_srgb(&ctx, Some(icc)),
+            Intent::RelativeColorimetric,
+            intent,
+            Flags::SOFT_PROOFING | Flags::BLACKPOINT_COMPENSATION,
+        ),
+        None => Transform::new_flags_context(ctx.clone(), &working(&ctx), PixelFormat::RGB_FLT, &display, PixelFormat::RGB_8, Intent::RelativeColorimetric, Flags::BLACKPOINT_COMPENSATION),
+    }
+    .map_err(|e| e.to_string())?;
+    let mut px = vec![[0u8; 3]; dw * dh];
+    tr.transform_pixels(bytemuck_cast(&lin), &mut px);
+    let (pw, ph) = lay.page_px;
+    let mut page = vec![255u8; pw * ph * 4];
+    for y in 0..dh {
+        for x in 0..dw {
+            let o = ((dy + y) * pw + dx + x) * 4;
+            page[o..o + 3].copy_from_slice(&px[y * dw + x]);
+        }
+    }
+    Ok(page)
+}
