@@ -160,9 +160,10 @@ pub fn dry_run(img: &crate::imgio::Image, uri: &str, caps: &crate::cups::Caps, p
     let (raster, w, h) = device_page(&page, pw, ph, land);
     let job = crate::cups::Job { printer_uri: uri, caps, media, borderless: media.borderless, copies: 1, dpi, format, data, name };
     let attrs = crate::cups::job_attributes(&job)?;
+    let intent_s = if icc.is_some_and(crate::color::is_rgb) { format!("{intent:?}") } else { "none (no printer profile: sRGB sent unchanged)".into() };
     let cal_s = cal.map(|k| format!("a {} b {} c {} d {} bleed {} mm", k.a, k.b, k.c, k.d, k.bleed)).unwrap_or_else(|| "none".into());
     let report = format!(
-        "{}raster: {w} x {h} px at {dpi} dpi (laid out {pw} x {ph}{}), size {}, paper {}, calibration {cal_s}, intent {intent:?}\nphoto cell on the laid-out page: {:?}, card frame {:?}\n{}",
+        "{}raster: {w} x {h} px at {dpi} dpi (laid out {pw} x {ph}{}), size {}, paper {}, calibration {cal_s}, intent {intent_s}\nphoto cell on the laid-out page: {:?}, card frame {:?}\n{}",
         crate::cups::describe_request(&job, &attrs),
         if land { ", turned clockwise to the device's portrait" } else { "" },
         c.size.key(),

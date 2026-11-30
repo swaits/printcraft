@@ -13,6 +13,9 @@ pub fn validate(data: &[u8]) -> Result<(), String> {
     if p.device_class() != ProfileClassSignature::OutputClass {
         return Err("That is not a printer profile (it describes a screen or a camera). Pick the profile made for your printer and paper.".into());
     }
+    if !color::usable_destination(data) {
+        return Err("That profile cannot be used for printing: PrintCraft cannot convert photo colors into it. Pick the profile made for your printer and paper.".into());
+    }
     Ok(())
 }
 

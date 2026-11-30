@@ -164,15 +164,23 @@ pub enum ExifColor {
 }
 
 /// EXIF ColorSpace (1 = sRGB; 0xFFFF = uncalibrated) with the Interoperability index (R03 = Adobe RGB, R98 = sRGB).
+/// Adobe RGB needs both: ColorSpace 0xFFFF and R03. Reads a JPEG APP1, a PNG eXIf chunk, or a TIFF's own Exif IFD.
 pub fn exif_color(data: &[u8]) -> ExifColor {
     let r = (|| {
-        let f = Tf::new(jpeg_exif(data)?)?;
+        let tiff = if data.starts_with(&[0xFF, 0xD8]) {
+            jpeg_exif(data)?
+        } else if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+            png_exif(data)?
+        } else {
+            data
+        };
+        let f = Tf::new(tiff)?;
         let exif = f.sub_ifd(f.u32_at(4)? as usize, 0x8769)?;
         let space = f.find(exif, 0xA001).and_then(|e| f.u16_at(e + 8));
         let interop = f.sub_ifd(exif, 0xA005).and_then(|i| f.find(i, 0x0001)).and_then(|e| f.t.get(e + 8..e + 11));
         Some(match (space, interop) {
             (Some(1), _) => ExifColor::Srgb,
-            (_, Some(b"R03")) => ExifColor::AdobeRgb,
+            (Some(0xFFFF), Some(b"R03")) => ExifColor::AdobeRgb,
             _ => ExifColor::Unknown,
         })
     })();
@@ -231,6 +239,12 @@ fn to_rgb16(samples: &[u16], channels: usize, max: u32) -> Vec<u16> {
     out
 }
 
+/// Adobe RGB profile and note for a photo whose only color information is the camera's EXIF tags.
+fn exif_adobe(data: &[u8]) -> Option<(Vec<u8>, String)> {
+    use crate::color::{rgb_profile_bytes, Curve, ADOBE_RGB};
+    (exif_color(data) == ExifColor::AdobeRgb).then(|| rgb_profile_bytes(ADOBE_RGB, Curve::Gamma(563.0 / 256.0))).flatten().map(|p| (p, "Photo: Adobe RGB (from the camera's color tag)".to_string()))
+}
+
 fn decode_png(data: &[u8]) -> Result<(Image, bool), String> {
     let mut dec = png::Decoder::new(Cursor::new(data));
     dec.set_transformations(png::Transformations::EXPAND);
@@ -249,6 +263,11 @@ fn decode_png(data: &[u8]) -> Result<(Image, bool), String> {
     };
     let ch = fr.color_type.samples();
     let gray = ch <= 2;
+    let bare = icc.is_none() && info.srgb.is_none() && info.coding_independent_code_points.is_none() && info.icc_profile.is_none() && info.gamma().is_none() && info.chromaticities().is_none();
+    let (icc, note) = match bare.then(|| exif_adobe(data)).flatten().filter(|_| !gray) {
+        Some((p, n)) => (Some(p), Some(n)),
+        None => (icc, None),
+    };
     if ch == 3 {
         // Opaque RGB (the common export): widen straight to 16 bit in parallel, same values as `to_rgb16`.
         use rayon::prelude::*;
@@ -257,13 +276,13 @@ fn decode_png(data: &[u8]) -> Result<(Image, bool), String> {
             png::BitDepth::Sixteen => raw.par_chunks(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect(),
             _ => raw.par_iter().map(|&v| v as u16 * 257).collect(),
         };
-        return Ok((Image { w: fr.width as usize, h: fr.height as usize, rgb, icc, note: None }, false));
+        return Ok((Image { w: fr.width as usize, h: fr.height as usize, rgb, icc, note }, false));
     }
     let (samples, max): (Vec<u16>, u32) = match fr.bit_depth {
         png::BitDepth::Sixteen => (buf[..fr.buffer_size()].chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect(), 65535),
         _ => (buf[..fr.buffer_size()].iter().map(|&v| v as u16).collect(), 255),
     };
-    Ok((Image { w: fr.width as usize, h: fr.height as usize, rgb: to_rgb16(&samples, ch, max), icc, note: None }, gray))
+    Ok((Image { w: fr.width as usize, h: fr.height as usize, rgb: to_rgb16(&samples, ch, max), icc, note }, gray))
 }
 
 /// Profiles implied by cICP, sRGB, or (only when nothing else is present) gAMA/cHRM.
@@ -358,10 +377,9 @@ fn decode_jpeg(data: &[u8]) -> Result<(Image, bool), String> {
         }
     };
     // No embedded profile: the camera's EXIF color tags decide between sRGB and Adobe RGB.
-    if icc.is_none() && note.is_none() && !gray && exif_color(data) == ExifColor::AdobeRgb {
-        use crate::color::{rgb_profile_bytes, Curve, ADOBE_RGB};
-        icc = rgb_profile_bytes(ADOBE_RGB, Curve::Gamma(563.0 / 256.0));
-        note = Some("Photo: Adobe RGB (from the camera's color tag)".into());
+    if icc.is_none() && note.is_none() && !gray && let Some((p, n)) = exif_adobe(data) {
+        icc = Some(p);
+        note = Some(n);
     }
     Ok((Image { w, h, rgb, icc, note }, gray))
 }
@@ -386,5 +404,10 @@ fn decode_tiff(data: &[u8]) -> Result<(Image, bool), String> {
         DecodingResult::U16(v) => (v, 65535),
         _ => return Err("unsupported TIFF sample format".into()),
     };
-    Ok((Image { w: w as usize, h: h as usize, rgb: to_rgb16(&samples, ch, max), icc, note: None }, ch <= 2))
+    let gray = ch <= 2;
+    let (icc, note) = match icc.is_none().then(|| exif_adobe(data)).flatten().filter(|_| !gray) {
+        Some((p, n)) => (Some(p), Some(n)),
+        None => (icc, None),
+    };
+    Ok((Image { w: w as usize, h: h as usize, rgb: to_rgb16(&samples, ch, max), icc, note }, gray))
 }

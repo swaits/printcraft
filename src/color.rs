@@ -24,6 +24,10 @@ pub enum Curve {
     Srgb,
     Gamma(f64),
     Linear,
+    /// Inverse of the ITU-R BT.709 OETF (H.273 transfers 1, 6, 14, 15).
+    Bt709,
+    /// Inverse of the SMPTE 240M OETF (H.273 transfer 7).
+    Smpte240,
 }
 
 fn tone(c: Curve) -> Option<ToneCurve> {
@@ -31,6 +35,10 @@ fn tone(c: Curve) -> Option<ToneCurve> {
         Curve::Linear => Some(ToneCurve::new(1.0)),
         Curve::Gamma(g) => Some(ToneCurve::new(g)),
         // IEC 61966-2.1 parametric type 4
+        // V = 1.099 L^0.45 - 0.099 (L >= 0.018), 4.5 L below; decoded: L = ((V + 0.099) / 1.099)^(1/0.45), V / 4.5 below 0.081
+        Curve::Bt709 => ToneCurve::new_parametric(4, &[1.0 / 0.45, 1.0 / 1.099, 0.099 / 1.099, 1.0 / 4.5, 0.081]).ok(),
+        // V = 1.1115 L^0.45 - 0.1115 (L >= 0.0228), 4 L below
+        Curve::Smpte240 => ToneCurve::new_parametric(4, &[1.0 / 0.45, 1.0 / 1.1115, 0.1115 / 1.1115, 0.25, 0.0913]).ok(),
         Curve::Srgb => ToneCurve::new_parametric(4, &[2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045]).ok(),
     }
 }
@@ -79,6 +87,21 @@ pub fn usable_source(icc: &[u8]) -> bool {
     let Ok(p) = Profile::new_icc_context(&ctx, icc) else { return false };
     p.color_space() == lcms2::ColorSpaceSignature::RgbData
         && Transform::<[u16; 3], [f32; 3], ThreadContext>::new_flags_context(ctx.clone(), &p, PixelFormat::RGB_16, &working(&ctx), PixelFormat::RGB_FLT, Intent::RelativeColorimetric, Flags::default()).is_ok()
+}
+
+/// Can the working space be converted into this profile for printing (both intents the print path may choose)?
+pub fn usable_destination(icc: &[u8]) -> bool {
+    let ctx = ThreadContext::new();
+    let Ok(p) = Profile::new_icc_context(&ctx, icc) else { return false };
+    [Intent::RelativeColorimetric, Intent::Perceptual].into_iter().all(|intent| {
+        Transform::<[f32; 3], [u16; 3], ThreadContext>::new_flags_context(ctx.clone(), &working(&ctx), PixelFormat::RGB_FLT, &p, PixelFormat::RGB_16, intent, Flags::BLACKPOINT_COMPENSATION)
+            .map(|t| {
+                let mut out = [[0u16; 3]];
+                t.transform_pixels(&[[0.2f32, 0.3, 0.4]], &mut out);
+                true
+            })
+            .unwrap_or(false)
+    })
 }
 
 fn working(ctx: &ThreadContext) -> Prof {
@@ -208,6 +231,9 @@ pub struct Proxy {
     pub h: usize,
     pub data: Vec<f32>,
     pub scale: f64,
+    /// About 100 000 unaveraged converted pixels spread over the whole photo; the gamut check reads these so fine
+    /// saturated detail is not averaged away. Empty: the gamut check samples `data`.
+    pub sample: Vec<[f32; 3]>,
 }
 
 fn source_rows<'a>(img: &'a Image, ctx: &ThreadContext) -> Result<RowFn<'a>, String> {
@@ -236,42 +262,54 @@ fn bytemuck_cast_mut<T, const N: usize>(s: &mut [T]) -> &mut [[T; N]] {
 }
 
 impl Proxy {
-    /// Preview/gamut proxy: box-average the source down to about the canvas size first (display only, in source
-    /// code values), then color-transform only those few pixels. The print path never uses this.
+    /// Preview/gamut proxy: color-transform the source to linear working space, then box-average it down to about the
+    /// canvas size (averaging in linear light, as a lens or a print would blend it). The print path never uses this.
     pub fn new(img: &Image) -> Result<Proxy, String> {
         let s = (PROXY_EDGE as f64 / img.w.max(img.h) as f64).min(1.0);
         let (w, h) = (((img.w as f64 * s).round() as usize).max(1), ((img.h as f64 * s).round() as usize).max(1));
-        let mut small = vec![0u16; w * h * 3];
-        small.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
-            let (y0, y1) = (y * img.h / h, ((y + 1) * img.h / h).max(y * img.h / h + 1).min(img.h));
-            let mut acc = vec![0u32; w * 3];
-            for x in 0..w {
-                let (x0, x1) = (x * img.w / w, ((x + 1) * img.w / w).max(x * img.w / w + 1).min(img.w));
-                let n = ((x1 - x0) * (y1 - y0)) as u32;
-                let a = &mut acc[x * 3..x * 3 + 3];
+        let mut data = vec![0f32; w * h * 3];
+        let band = h.div_ceil(rayon::current_num_threads() * 2).max(1);
+        data.par_chunks_mut(band * w * 3).enumerate().try_for_each(|(b, chunk)| -> Result<(), String> {
+            let ctx = ThreadContext::new();
+            let mut rows = source_rows(img, &ctx)?;
+            let mut lin = vec![0f32; img.w * 3];
+            let mut acc = vec![0f32; w * 3];
+            for (i, orow) in chunk.chunks_exact_mut(w * 3).enumerate() {
+                let y = b * band + i;
+                let (y0, y1) = (y * img.h / h, ((y + 1) * img.h / h).max(y * img.h / h + 1).min(img.h));
+                acc.fill(0.0);
                 for yy in y0..y1 {
-                    for px in img.rgb[(yy * img.w + x0) * 3..(yy * img.w + x1) * 3].chunks_exact(3) {
-                        a[0] += px[0] as u32;
-                        a[1] += px[1] as u32;
-                        a[2] += px[2] as u32;
+                    rows(yy, &mut lin);
+                    for x in 0..w {
+                        let (x0, x1) = (x * img.w / w, ((x + 1) * img.w / w).max(x * img.w / w + 1).min(img.w));
+                        for px in lin[x0 * 3..x1 * 3].chunks_exact(3) {
+                            acc[x * 3] += px[0];
+                            acc[x * 3 + 1] += px[1];
+                            acc[x * 3 + 2] += px[2];
+                        }
                     }
                 }
-                for c in 0..3 {
-                    row[x * 3 + c] = ((a[c] + n / 2) / n) as u16;
+                for x in 0..w {
+                    let (x0, x1) = (x * img.w / w, ((x + 1) * img.w / w).max(x * img.w / w + 1).min(img.w));
+                    let n = ((x1 - x0) * (y1 - y0)) as f32;
+                    for c in 0..3 {
+                        orow[x * 3 + c] = acc[x * 3 + c] / n;
+                    }
                 }
             }
-        });
-        let mut data = vec![0f32; w * h * 3];
-        let band = (w * h).div_ceil(rayon::current_num_threads() * 2).max(1);
-        data.par_chunks_mut(band * 3).zip(small.par_chunks(band * 3)).try_for_each(|(o, i)| -> Result<(), String> {
-            let ctx = ThreadContext::new();
-            let src = load_or_srgb(&ctx, img.icc.as_deref());
-            let tr: Transform<[u16; 3], [f32; 3], ThreadContext> =
-                Transform::new_flags_context(ctx.clone(), &src, PixelFormat::RGB_16, &working(&ctx), PixelFormat::RGB_FLT, Intent::RelativeColorimetric, Flags::default()).map_err(|e| e.to_string())?;
-            tr.transform_pixels(bytemuck_cast(i), bytemuck_cast_mut(o));
             Ok(())
         })?;
-        Ok(Proxy { w, h, data, scale: w as f64 / img.w as f64 })
+        // unaveraged sample, one pixel per cell of a jittered stride (so stripes cannot hide between the samples)
+        let total = img.w * img.h;
+        let step = (total / 100_000).max(1);
+        let picks: Vec<usize> = (0..total.div_ceil(step)).map(|i| (i * step + (i.wrapping_mul(2654435761) >> 7) % step).min(total - 1)).collect();
+        let src: Vec<[u16; 3]> = picks.iter().map(|&p| [img.rgb[p * 3], img.rgb[p * 3 + 1], img.rgb[p * 3 + 2]]).collect();
+        let ctx = ThreadContext::new();
+        let tr: Transform<[u16; 3], [f32; 3], ThreadContext> =
+            Transform::new_flags_context(ctx.clone(), &load_or_srgb(&ctx, img.icc.as_deref()), PixelFormat::RGB_16, &working(&ctx), PixelFormat::RGB_FLT, Intent::RelativeColorimetric, Flags::default()).map_err(|e| e.to_string())?;
+        let mut sample = vec![[0f32; 3]; src.len()];
+        tr.transform_pixels(&src, &mut sample);
+        Ok(Proxy { w, h, data, scale: w as f64 / img.w as f64, sample })
     }
 }
 
@@ -306,9 +344,12 @@ pub fn clipped_share(proxy: &Proxy, printer_icc: &[u8]) -> Result<f64, String> {
     use lcms2::{CIELabExt, CIEXYZ, CIEXYZExt};
     const D50: CIEXYZ = CIEXYZ { X: 0.9642, Y: 1.0, Z: 0.8249 };
     let ctx = ThreadContext::new();
-    let all: &[[f32; 3]] = bytemuck_cast(&proxy.data);
-    let step = (all.len() / 100_000).max(1);
-    let sample: Vec<[f32; 3]> = all.iter().step_by(step).copied().collect();
+    let sample: Vec<[f32; 3]> = if proxy.sample.is_empty() {
+        let all: &[[f32; 3]] = bytemuck_cast(&proxy.data);
+        all.iter().step_by((all.len() / 100_000).max(1)).copied().collect()
+    } else {
+        proxy.sample.clone()
+    };
     if sample.is_empty() {
         return Ok(0.0);
     }
@@ -429,7 +470,7 @@ pub fn render_display(proxy: &Proxy, display_icc: Option<&[u8]>, proof: Option<(
                 Intent::RelativeColorimetric,
                 Flags::SOFT_PROOFING | Flags::BLACKPOINT_COMPENSATION,
             ),
-            None => Transform::new_flags_context(ctx.clone(), &working(&ctx), PixelFormat::RGB_FLT, &display, PixelFormat::RGB_8, Intent::RelativeColorimetric, Flags::BLACKPOINT_COMPENSATION),
+            None => Transform::new_flags_context(ctx.clone(), &working(&ctx), PixelFormat::RGB_FLT, &display, PixelFormat::RGB_8, Intent::RelativeColorimetric, Flags::default()),
         }
         .map_err(|e| e.to_string())?;
         let mut px = vec![[0u8; 3]; l.len() / 3];

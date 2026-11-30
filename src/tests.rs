@@ -208,10 +208,10 @@ fn resample_is_identity_at_scale_one_and_keeps_mean_when_downscaling() {
 fn gamut_check_switches_intent() {
     // A tiny printer "gamut": sRGB-primaries profile (so saturated AdobeRGB-ish pixels fall outside).
     let printer = rgb_profile_bytes(REC709, Curve::Srgb).unwrap();
-    let inside = Proxy { w: 8, h: 8, data: vec![0.2; 8 * 8 * 3], scale: 1.0 };
+    let inside = Proxy { w: 8, h: 8, data: vec![0.2; 8 * 8 * 3], scale: 1.0, sample: vec![] };
     assert_eq!(plan(&inside, Some(&printer)).intent, Intent::RelativeColorimetric);
     // linear ProPhoto saturated green is far outside sRGB
-    let outside = Proxy { w: 8, h: 8, data: [0.0, 0.5, 0.0].repeat(64), scale: 1.0 };
+    let outside = Proxy { w: 8, h: 8, data: [0.0, 0.5, 0.0].repeat(64), scale: 1.0, sample: vec![] };
     let p = plan(&outside, Some(&printer));
     assert_eq!(p.intent, Intent::Perceptual, "{p:?}");
     assert!(plan(&outside, None).driver_color);
@@ -232,7 +232,7 @@ fn proxy_of(rgb8: &[[u8; 3]], space: Primaries, curve: Curve) -> Proxy {
     let tr: Transform<[u8; 3], [f32; 3], _> = Transform::new_flags_context(ctx.clone(), &src, PixelFormat::RGB_8, &work, PixelFormat::RGB_FLT, Intent::RelativeColorimetric, Flags::default()).unwrap();
     let mut out = vec![[0f32; 3]; rgb8.len()];
     tr.transform_pixels(rgb8, &mut out);
-    Proxy { w: rgb8.len(), h: 1, data: out.into_iter().flatten().collect(), scale: 1.0 }
+    Proxy { w: rgb8.len(), h: 1, data: out.into_iter().flatten().collect(), scale: 1.0, sample: vec![] }
 }
 
 /// A dark, mostly olive photo like the owner's DSC09605: a quarter of the pixels are darker than the printer's own
@@ -1346,4 +1346,250 @@ fn heic_rotation_is_applied_exactly_once() {
     let top = &r.rgb[(8 * 48 + 24) * 3..][..3];
     let bottom = &r.rgb[(56 * 48 + 24) * 3..][..3];
     assert!(top[0] > 50000 && bottom[2] > 50000, "top {top:?} bottom {bottom:?}");
+}
+
+// ---------------------------------------------------------------- color review fixes
+
+fn flat_png16(v: u16, w: usize, h: usize) -> Vec<u8> {
+    png_bytes(&vec![v; w * h * 3], w, h, None)
+}
+
+/// Linear working-space luminance of the first proxy pixel.
+fn first_linear(img: &Image) -> f32 {
+    let p = Proxy::new(img).unwrap();
+    assert!((p.data[0] - p.data[1]).abs() < 0.003 && (p.data[1] - p.data[2]).abs() < 0.003, "neutral stays neutral: {:?}", &p.data[..3]);
+    p.data[1]
+}
+
+#[test]
+fn cicp_transfers_decode_with_their_own_curves() {
+    let mid = 32896u16; // 0.502
+    let base = flat_png16(mid, 8, 8);
+    let lin = |p: u8, t: u8| first_linear(&imgio::decode(&with_chunk(&base, b"cICP", &[p, t, 0, 1])).unwrap());
+    // BT.2020 SDR (transfer 14) and BT.709 (1): ((0.502 + 0.099) / 1.099)^(1/0.45) = 0.262, not gamma 2.4's 0.191
+    for t in [1u8, 6, 14, 15] {
+        let l = lin(9, t);
+        assert!((l - 0.2613).abs() < 0.004, "transfer {t}: {l}");
+    }
+    assert!((lin(1, 1) - 0.2613).abs() < 0.004, "BT.709 primaries with the BT.709 curve are no longer treated as sRGB");
+    assert!((lin(9, 4) - 0.502f32.powf(2.2)).abs() < 0.004, "gamma 2.2");
+    assert!((lin(9, 5) - 0.502f32.powf(2.8)).abs() < 0.004, "gamma 2.8");
+    assert!((lin(9, 13) - 0.2159).abs() < 0.004, "sRGB curve unchanged");
+    // SMPTE 240M: ((0.502 + 0.1115) / 1.1115)^(1/0.45)
+    let l240 = lin(9, 7);
+    assert!((l240 - ((0.502f32 + 0.1115) / 1.1115).powf(1.0 / 0.45)).abs() < 0.004, "240M {l240}");
+}
+
+#[test]
+fn proxy_averages_in_linear_light() {
+    // black/white columns, shrunk 2:1 by the proxy: half the light is 0.5 linear (gamma-code averaging gave 0.21)
+    let (w, h) = (3200usize, 4usize);
+    let rgb: Vec<u16> = (0..w * h).flat_map(|i| if (i % w) % 2 == 0 { [0u16; 3] } else { [65535u16; 3] }).collect();
+    let img = Image { w, h, rgb, icc: None, note: None };
+    let p = Proxy::new(&img).unwrap();
+    assert_eq!((p.w, p.h), (1600, 2));
+    for px in p.data.chunks_exact(3) {
+        assert!((px[1] - 0.5).abs() < 0.01, "got {}", px[1]);
+    }
+}
+
+#[test]
+fn fine_saturated_detail_is_judged_like_a_flat_field() {
+    // 1-pixel columns alternating Display P3 red and green; averaged, they land on an in-gamut olive
+    let p3 = rgb_profile_bytes(P3, Curve::Srgb).unwrap();
+    let (w, h) = (3200usize, 4usize);
+    let stripes: Vec<u16> = (0..w * h).flat_map(|i| if (i % w) % 2 == 0 { [65535u16, 0, 0] } else { [0u16, 65535, 0] }).collect();
+    let flat: Vec<u16> = (0..w * h).flat_map(|i| if (i / w) % 2 == 0 { [65535u16, 0, 0] } else { [0u16, 65535, 0] }).collect();
+    let mk = |rgb| Image { w, h, rgb, icc: Some(p3.clone()), note: None };
+    let fine = plan(&Proxy::new(&mk(stripes)).unwrap(), Some(CP1200));
+    let coarse = plan(&Proxy::new(&mk(flat)).unwrap(), Some(CP1200));
+    assert_eq!(coarse.intent, Intent::Perceptual, "{}", coarse.reason);
+    assert_eq!(fine.intent, Intent::Perceptual, "fine stripes: {}", fine.reason);
+}
+
+/// Exif IFD (ColorSpace and/or Interoperability index) and its interop IFD, to be placed at absolute offset `base` of a TIFF.
+fn exif_ifd_at(base: u32, space: Option<u16>, interop: Option<&[u8; 4]>) -> Vec<u8> {
+    let n = space.is_some() as u16 + interop.is_some() as u16;
+    let interop_at = base + 2 + n as u32 * 12 + 4;
+    let mut t = n.to_le_bytes().to_vec();
+    if let Some(s) = space {
+        t.extend_from_slice(&[0x01, 0xA0, 3, 0, 1, 0, 0, 0]);
+        t.extend_from_slice(&(s as u32).to_le_bytes());
+    }
+    if interop.is_some() {
+        t.extend_from_slice(&[0x05, 0xA0, 4, 0, 1, 0, 0, 0]);
+        t.extend_from_slice(&interop_at.to_le_bytes());
+    }
+    t.extend_from_slice(&0u32.to_le_bytes());
+    if let Some(i) = interop {
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&[0x01, 0x00, 2, 0, 4, 0, 0, 0]);
+        t.extend_from_slice(i);
+        t.extend_from_slice(&0u32.to_le_bytes());
+    }
+    t
+}
+
+/// Standalone TIFF structure (as in an eXIf chunk) carrying that Exif IFD.
+fn exif_tiff_body(space: Option<u16>, interop: Option<&[u8; 4]>) -> Vec<u8> {
+    let mut t = b"II*\0".to_vec();
+    t.extend_from_slice(&8u32.to_le_bytes());
+    t.extend_from_slice(&1u16.to_le_bytes());
+    t.extend_from_slice(&[0x69, 0x87, 4, 0, 1, 0, 0, 0]);
+    t.extend_from_slice(&26u32.to_le_bytes());
+    t.extend_from_slice(&0u32.to_le_bytes());
+    t.extend(exif_ifd_at(26, space, interop));
+    t
+}
+
+/// A TIFF photo (no ICC) whose IFD0 points at an Exif IFD appended to the file.
+fn tiff_with_exif(space: Option<u16>, interop: Option<&[u8; 4]>) -> Vec<u8> {
+    use tiff::encoder::{colortype, TiffEncoder};
+    let px = pattern(16, 16);
+    let build = |ptr: u32| {
+        let mut cur = Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut cur).unwrap();
+        let mut img = enc.new_image::<colortype::RGB16>(16, 16).unwrap();
+        img.encoder().write_tag(tiff::tags::Tag::Unknown(0x8769), ptr).unwrap();
+        img.write_data(&px).unwrap();
+        cur.into_inner()
+    };
+    let len = build(0).len() as u32;
+    let mut out = build(len);
+    out.extend(exif_ifd_at(len, space, interop));
+    out
+}
+
+#[test]
+fn adobe_rgb_from_exif_needs_colorspace_ffff_and_r03_in_jpeg_png_and_tiff() {
+    let plain = flat_jpeg([90, 190, 90]);
+    // R03 without ColorSpace 0xFFFF is not enough
+    let j = insert_segment(&plain, 0xE1, &exif_color_app1(2, Some(b"R03\0")));
+    assert!(imgio::decode(&j).unwrap().icc.is_none(), "JPEG R03 with ColorSpace 2");
+    let base = png_bytes(&pattern(16, 16), 16, 16, None);
+    let is_adobe = |img: Image| img.icc.is_some() && img.note.as_deref().is_some_and(|n| n.contains("Adobe RGB"));
+    // PNG eXIf
+    assert!(is_adobe(imgio::decode(&with_chunk(&base, b"eXIf", &exif_tiff_body(Some(0xFFFF), Some(b"R03\0")))).unwrap()), "PNG eXIf Adobe RGB");
+    assert!(imgio::decode(&with_chunk(&base, b"eXIf", &exif_tiff_body(None, Some(b"R03\0")))).unwrap().icc.is_none(), "PNG R03 alone");
+    assert!(imgio::decode(&with_chunk(&base, b"eXIf", &exif_tiff_body(Some(1), Some(b"R98\0")))).unwrap().icc.is_none(), "PNG sRGB");
+    // an explicit sRGB chunk beats EXIF
+    let tagged = with_chunk(&with_chunk(&base, b"sRGB", &[0]), b"eXIf", &exif_tiff_body(Some(0xFFFF), Some(b"R03\0")));
+    assert!(imgio::decode(&tagged).unwrap().icc.is_none(), "PNG sRGB chunk wins over EXIF");
+    // TIFF
+    assert!(is_adobe(imgio::decode(&tiff_with_exif(Some(0xFFFF), Some(b"R03\0"))).unwrap()), "TIFF Adobe RGB");
+    assert!(imgio::decode(&tiff_with_exif(None, Some(b"R03\0"))).unwrap().icc.is_none(), "TIFF R03 alone");
+    assert!(imgio::decode(&tiff_with_exif(Some(1), None)).unwrap().icc.is_none(), "TIFF sRGB");
+}
+
+/// A LUT-only RGB profile (A2B0, XYZ PCS, no colorant tags) that behaves like the given matrix space.
+fn lut_profile(space: Primaries, class: lcms2::ProfileClassSignature) -> Vec<u8> {
+    use lcms2::{ColorSpaceSignature as Cs, Pipeline, Stage, Tag, TagSignature, ToneCurve};
+    // columns of the matrix: pure linear R, G, B through the space to XYZ (D50)
+    let ctx = lcms2::ThreadContext::new();
+    let lin = Profile::new_icc_context(&ctx, &rgb_profile_bytes(space, Curve::Linear).unwrap()).unwrap();
+    let t: Transform<[f64; 3], [f64; 3], _> = Transform::new_context(ctx.clone(), &lin, PixelFormat::RGB_DBL, &Profile::new_xyz_context(&ctx), PixelFormat::XYZ_DBL, Intent::RelativeColorimetric).unwrap();
+    let mut cols = [[0f64; 3]; 3];
+    t.transform_pixels(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], &mut cols);
+    let k = 1.0 / (1.0 + 32767.0 / 32768.0); // XYZ encoding inside ICC pipelines
+    let m: Vec<f64> = (0..3).flat_map(|r| (0..3).map(move |c| (r, c))).map(|(r, c)| cols[c][r] * k).collect();
+    let g = ToneCurve::new(2.2);
+    let pipe = Pipeline::new(3, 3).unwrap();
+    let id = ToneCurve::new(1.0);
+    // M curves, matrix, B curves: the order an ICC mAB tag stores
+    let stages = [Stage::new_tone_curves(&[&g, &g, &g]).unwrap(), Stage::new_matrix(&m, 3, 3, None).unwrap(), Stage::new_tone_curves(&[&id, &id, &id]).unwrap()];
+    for s in stages {
+        // SAFETY: `Stage` is a single owning pointer; the pipeline takes ownership of it, so it is forgotten here.
+        let raw: *mut lcms2_sys::Stage = unsafe { std::mem::transmute_copy(&s) };
+        std::mem::forget(s);
+        let pp: *mut lcms2_sys::Pipeline = unsafe { std::mem::transmute_copy(&pipe) };
+        assert!(unsafe { lcms2_sys::cmsPipelineInsertStage(pp, lcms2_sys::StageLoc::AT_END, raw) } != 0);
+    }
+    let mut p = Profile::new_placeholder();
+    p.set_version(4.3);
+    p.set_device_class(class);
+    p.set_color_space(Cs::RgbData);
+    p.set_pcs(Cs::XYZData);
+    assert!(p.write_tag(TagSignature::AToB0Tag, Tag::Pipeline(&pipe)));
+    p.icc().unwrap()
+}
+
+#[test]
+fn lut_based_profile_family_choice_uses_its_real_primaries() {
+    use crate::profiles::Space::{self, *};
+    let all = [Srgb, AdobeRgb, DisplayP3];
+    let pick = |sp: Primaries| -> Space {
+        let icc = lut_profile(sp, lcms2::ProfileClassSignature::DisplayClass);
+        assert!(!Profile::new_icc(&icc).unwrap().has_tag(lcms2::TagSignature::RedColorantTag), "no matrix colorants");
+        crate::source::best_space(Some(&icc), &all)
+    };
+    assert_eq!(pick(ADOBE_RGB), AdobeRgb, "LUT profile of Adobe RGB (was treated as sRGB)");
+    assert_eq!(pick(P3), DisplayP3);
+    assert_eq!(pick(REC709), Srgb);
+}
+
+#[test]
+fn a_profile_that_cannot_be_a_destination_is_refused_in_plain_words() {
+    use lcms2::ProfileClassSignature::OutputClass;
+    // A2B0 only: it can read device colors but has no table or matrix to go the other way
+    let lut_only = lut_profile(REC709, OutputClass);
+    let e = crate::profiles::validate(&lut_only).expect_err("no way into this profile");
+    assert!(e.contains("cannot be used for printing"), "{e}");
+    // a real printer profile and a matrix output profile (lcms inverts the matrix) are accepted
+    assert!(crate::profiles::validate(CP1200).is_ok());
+    let mut m = Profile::new_icc(&rgb_profile_bytes(REC709, Curve::Srgb).unwrap()).unwrap();
+    m.set_device_class(OutputClass);
+    assert!(crate::profiles::validate(&m.icc().unwrap()).is_ok(), "matrix output profile is usable");
+}
+
+#[test]
+fn display_preview_is_plain_relative_colorimetric_without_black_point_compensation() {
+    // a display whose black is raised (curve value 0.02 at zero): black point compensation would remap the shadows
+    let ctx = lcms2::ThreadContext::new();
+    let curve = lcms2::ToneCurve::new_parametric(6, &[2.2, 1.0, 0.0, 0.02]).unwrap();
+    let xy = |v: (f64, f64)| lcms2::CIExyY { x: v.0, y: v.1, Y: 1.0 };
+    let ((r, g, b), w) = REC709;
+    let prim = lcms2::CIExyYTRIPLE { Red: xy(r), Green: xy(g), Blue: xy(b) };
+    let disp = Profile::new_rgb_context(&ctx, &xy(w), &prim, &[&curve, &curve, &curve]).unwrap().icc().unwrap();
+    let px = [0.02f32, 0.03, 0.05];
+    let proxy = Proxy { w: 1, h: 1, data: px.to_vec(), scale: 1.0, sample: vec![] };
+    let got = render_display(&proxy, Some(&disp), None).unwrap().rgba;
+    let work = Profile::new_icc_context(&ctx, &rgb_profile_bytes(PROPHOTO_FOR_TEST, Curve::Linear).unwrap()).unwrap();
+    let d = Profile::new_icc_context(&ctx, &disp).unwrap();
+    let tr: Transform<[f32; 3], [u8; 3], _> = Transform::new_flags_context(ctx.clone(), &work, PixelFormat::RGB_FLT, &d, PixelFormat::RGB_8, Intent::RelativeColorimetric, Flags::default()).unwrap();
+    let mut want = [[0u8; 3]];
+    tr.transform_pixels(&[px], &mut want);
+    assert_eq!(&got[..3], &want[0], "plain conversion, no black point compensation");
+}
+
+fn heif_alpha_bytes(fmt: libheif_rs::CompressionFormat) -> Vec<u8> {
+    use libheif_rs::*;
+    let (w, h) = (64u32, 48u32);
+    let mut img = Image::new(w, h, ColorSpace::Rgb(RgbChroma::Rgba)).unwrap();
+    img.create_plane(Channel::Interleaved, w, h, 32).unwrap();
+    let pl = img.planes_mut().interleaved.unwrap();
+    let stride = pl.stride;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            // left half opaque red, right half fully transparent black
+            let c = if x < w as usize / 2 { [220, 30, 30, 255] } else { [0, 0, 0, 0] };
+            pl.data[y * stride + x * 4..][..4].copy_from_slice(&c);
+        }
+    }
+    let lib = LibHeif::new();
+    let mut ctx = HeifContext::new().unwrap();
+    let mut enc = lib.encoder_for_format(fmt).unwrap();
+    enc.set_quality(EncoderQuality::LossLess).unwrap();
+    ctx.encode_image(&img, &mut enc, None).unwrap();
+    ctx.write_to_bytes().unwrap()
+}
+
+#[test]
+fn heic_and_avif_transparency_is_composited_on_white() {
+    use libheif_rs::CompressionFormat::{Av1, Hevc};
+    for (name, fmt) in [("HEIC", Hevc), ("AVIF", Av1)] {
+        let img = imgio::decode(&heif_alpha_bytes(fmt)).unwrap();
+        let (red, clear) = (&img.rgb[(24 * 64 + 8) * 3..][..3], &img.rgb[(24 * 64 + 56) * 3..][..3]);
+        assert!(red[0] > 50000 && red[2] < 20000, "{name} opaque red {red:?}");
+        assert!(clear.iter().all(|&v| v > 64000), "{name} transparent area is white, got {clear:?}");
+    }
 }

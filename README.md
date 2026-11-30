@@ -35,7 +35,7 @@ and print it with careful color management. No printer driver packages are neede
 - After Print the job is followed (Get-Job-Attributes every 2 s) and the status line shows its real state: Printing…, Printed,
   Waiting: another job is ahead of this one, The printer isn't responding…, Canceled, Failed: <reason>. Jobs are filed under the login name.
 - Sends the exact page-size pixels (for example 1200x1800 for 4x6 in at 300 dpi) as a lossless PWG raster
-  (or Apple URF); JPEG (quality 98) only if the printer offers nothing lossless. The job asks for
+  (or Apple URF); JPEG (quality 100, 4:4:4) only if the printer offers nothing lossless. The job asks for
   `print-scaling=none` so nothing re-scales it.
 
 ## Calibrate (Gutenprint canvas queues, such as the Canon SELPHY)
@@ -53,7 +53,7 @@ would receive and prints the job attributes; nothing is sent. The last printer a
 
 1. Decide the source color in one place (`src/source.rs`), then keep the pixels at 16 bit (8- and 16-bit input; HEIC/AVIF 10/12-bit
    are widened). Order: an embedded ICC profile (PNG iCCP, TIFF tag 34675, JPEG APP2 multi-segment, HEIC/AVIF ICC) wins, except that
-   a PNG cICP chunk takes precedence over iCCP (PNG 3rd edition); then code points (PNG cICP, HEIF/AVIF nclx: BT.709/sRGB, Display
+   a PNG cICP chunk takes precedence over iCCP (PNG 3rd edition); then code points (PNG cICP, HEIF/AVIF nclx: BT.709/601/2020 curves, gamma 2.2/2.8, sRGB, Display
    P3, BT.2020 SDR); then PNG sRGB, then gAMA/cHRM only when nothing else is present; then, for a JPEG without a profile, EXIF
    (ColorSpace 0xFFFF with Interoperability index R03 is Adobe RGB 1998, built in code; ColorSpace 1 is sRGB). Anything else is
    untagged = sRGB. Gray photos with a gray ICC profile are converted through it (untagged gray is sRGB gray). CMYK JPEGs (Adobe

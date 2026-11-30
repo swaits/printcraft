@@ -30,18 +30,31 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
 
     let lib = LibHeif::new();
     let hdr = bits > 8;
-    let chroma = if hdr { RgbChroma::HdrRgbLe } else { RgbChroma::Rgb };
+    let alpha = handle.has_alpha_channel();
+    let chroma = match (hdr, alpha) {
+        (false, false) => RgbChroma::Rgb,
+        (false, true) => RgbChroma::Rgba,
+        (true, false) => RgbChroma::HdrRgbLe,
+        (true, true) => RgbChroma::HdrRgbaLe,
+    };
     let img = lib.decode(&handle, ColorSpace::Rgb(chroma), None).map_err(|e| format!("could not decode this HEIF/AVIF photo: {e}"))?;
     let plane = img.planes().interleaved.ok_or("no pixel data in this HEIF/AVIF photo")?;
     let (w, h) = (plane.width as usize, plane.height as usize);
     let max = (1u32 << bits.min(16)) - 1;
+    let ch = if alpha { 4 } else { 3 };
     let mut rgb = Vec::with_capacity(w * h * 3);
     for y in 0..h {
         let row = &plane.data[y * plane.stride..];
-        if hdr {
-            rgb.extend(row[..w * 6].chunks_exact(2).map(|b| (u16::from_le_bytes([b[0], b[1]]) as u32).min(max) * 65535 / max).map(|v| v as u16));
+        // samples scaled to 16 bit
+        let px: Vec<u16> = if hdr {
+            row[..w * ch * 2].chunks_exact(2).map(|b| ((u16::from_le_bytes([b[0], b[1]]) as u32).min(max) * 65535 / max) as u16).collect()
         } else {
-            rgb.extend(row[..w * 3].iter().map(|&v| v as u16 * 257));
+            row[..w * ch].iter().map(|&v| v as u16 * 257).collect()
+        };
+        for p in px.chunks_exact(ch) {
+            // transparent areas are composited on white, as for PNG/TIFF/JPEG (imgio::to_rgb16)
+            let a = if alpha { p[3] as u32 } else { 65535 };
+            rgb.extend(p[..3].iter().map(|&c| ((c as u32 * a + 65535 * (65535 - a)) / 65535) as u16));
         }
     }
     let mut out = Image { w, h, rgb, icc, note };

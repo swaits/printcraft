@@ -17,11 +17,14 @@ pub fn cicp_profile(primaries: u8, transfer: u8) -> Result<Option<Vec<u8>>, Stri
     }
     let curve = match transfer {
         8 => Curve::Linear,
-        1 | 6 | 14 | 15 => Curve::Gamma(2.4),
+        1 | 6 | 14 | 15 => Curve::Bt709,
+        4 => Curve::Gamma(2.2),
+        5 => Curve::Gamma(2.8),
+        7 => Curve::Smpte240,
         _ => Curve::Srgb,
     };
     Ok(match primaries {
-        1 if !matches!(transfer, 8) => None, // BT.709 primaries with an sRGB-like transfer
+        1 if matches!(curve, Curve::Srgb) => None, // BT.709 primaries with an sRGB-like transfer
         1 => color::rgb_profile_bytes(REC709, curve),
         12 => color::rgb_profile_bytes(P3, curve),
         9 => color::rgb_profile_bytes(BT2020, curve),
@@ -110,6 +113,24 @@ fn primaries_xy(icc: &[u8]) -> Option<Tri> {
     Some([xy(RedColorantTag)?, xy(GreenColorantTag)?, xy(BlueColorantTag)?])
 }
 
+/// Primaries of any RGB profile: its matrix colorants when it has them, else (a LUT-based profile) pure R, G and B
+/// sent through it to XYZ, relative colorimetric, which is the same D50-adapted measure.
+fn effective_primaries(icc: &[u8]) -> Option<Tri> {
+    primaries_xy(icc).or_else(|| {
+        let ctx = ThreadContext::new();
+        let src = Profile::new_icc_context(&ctx, icc).ok().filter(|p| p.color_space() == ColorSpaceSignature::RgbData)?;
+        let tr: Transform<[f64; 3], [f64; 3], ThreadContext> =
+            Transform::new_context(ctx.clone(), &src, PixelFormat::RGB_DBL, &Profile::new_xyz_context(&ctx), PixelFormat::XYZ_DBL, Intent::RelativeColorimetric).ok()?;
+        let mut xyz = [[0f64; 3]; 3];
+        tr.transform_pixels(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], &mut xyz);
+        let xy = |v: [f64; 3]| {
+            let s = v[0] + v[1] + v[2];
+            (s > 1e-9).then(|| (v[0] / s, v[1] / s))
+        };
+        Some([xy(xyz[0])?, xy(xyz[1])?, xy(xyz[2])?])
+    })
+}
+
 fn area(t: &Tri) -> f64 {
     ((t[1].0 - t[0].0) * (t[2].1 - t[0].1) - (t[2].0 - t[0].0) * (t[1].1 - t[0].1)) / 2.0
 }
@@ -141,14 +162,14 @@ fn overlap(s: &Tri, c: &Tri) -> f64 {
     (0..poly.len()).map(|i| (poly[i].0 * poly[(i + 1) % poly.len()].1 - poly[(i + 1) % poly.len()].0 * poly[i].1) / 2.0).sum::<f64>().abs()
 }
 
-/// Which of the source spaces `have` a photo should use. The photo's primaries (none = sRGB) are compared with each
+/// Which of the source spaces `have` a photo should use. The photo's primaries (none = sRGB; a profile without matrix colorants is measured through its tables) are compared with each
 /// space's: the smallest space that still contains them wins (sRGB photo -> sRGB, Adobe RGB photo -> Adobe RGB, P3 ->
 /// P3); when none contains them (BT.2020, ProPhoto, a profile without matrix colorants is treated as sRGB) the space
 /// that overlaps the photo's gamut most wins, which among Adobe RGB and P3 is the one losing the least of it.
 pub fn best_space(photo_icc: Option<&[u8]>, have: &[crate::profiles::Space]) -> crate::profiles::Space {
     use crate::profiles::Space::*;
     let tri = |p| color::rgb_profile_bytes(p, Curve::Srgb).and_then(|b| primaries_xy(&b)).expect("reference primaries");
-    let src = photo_icc.and_then(primaries_xy).unwrap_or_else(|| tri(REC709));
+    let src = photo_icc.and_then(effective_primaries).unwrap_or_else(|| tri(REC709));
     let cand = |s| tri(match s { Srgb => REC709, AdobeRgb => color::ADOBE_RGB, DisplayP3 => P3 });
     let contains = |c: &Tri| src.iter().all(|&p| (0..3).all(|k| side(c[k], c[(k + 1) % 3], p) >= -0.006));
     let scored: Vec<_> = have.iter().map(|&s| (s, cand(s))).collect();
