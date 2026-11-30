@@ -145,7 +145,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, arg: Option<PathBuf>) -> App {
         style::install(&cc.egui_ctx);
         let (tx, rx) = channel();
-        let display_icc = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join(".config/printcraft/display.icc")).ok()).filter(|d| color::is_rgb(d));
+        let display_icc = crate::display::resolve();
         let mut app = App {
             tx, rx, img: None, rot: 0, proxy: None, path: None, color_gen: 0, plan_dirty: false, disp_dirty: false, shown_proof: false, printers: vec![], searching: false, usb_hint: None, sel: None, caps: None, media_idx: 0,
             size: Size::Full, whole: false, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], profile: None, store: Store::load(&settings::default_path()), store_path: settings::default_path(), prefs_dirty: false, user_picked: false, calib_open: false, calib_edit: [0.0; 4], calib_bleed: settings::Calibration::BLEED_MM, shot_calib: std::env::var_os("PRINTCRAFT_SHOT_CALIB").is_some(), printer_icc: None, plan: None,
@@ -210,7 +210,7 @@ impl App {
         let folder = self.store.last_folder.clone().map(PathBuf::from).filter(|d| d.is_dir());
         std::thread::spawn(move || {
             let dialog = || {
-                let d = rfd::FileDialog::new().add_filter("Images", &["png", "tif", "tiff", "jpg", "jpeg"]);
+                let d = rfd::FileDialog::new().add_filter("Images", &["png", "tif", "tiff", "jpg", "jpeg", "heic", "heif", "avif"]);
                 folder.clone().map_or(d.clone(), |f| d.set_directory(f)).pick_file()
             };
             let path = match path.or_else(dialog) {
@@ -491,6 +491,9 @@ impl App {
                             self.color_gen += 1; // drop jobs for the previous photo
                             self.refresh_color(ctx, true, false);
                             self.status.clear();
+                            if let Some(n) = self.img.as_ref().and_then(|i| i.note.clone()).filter(|n| n == crate::source::DAMAGED) {
+                                self.status = n;
+                            }
                         }
                         Err(e) if e.is_empty() => {}
                         Err(e) => self.status = e,
@@ -1033,6 +1036,14 @@ impl App {
                 }
             });
         });
+        let mismatch = self.profile.and_then(|i| self.prof_desc.get(i)).zip(self.sel.and_then(|i| self.printers.get(i))).and_then(|(d, p)| {
+            let stem = self.profile.and_then(|i| self.profiles.get(i)).map(|(s, _)| s.as_str()).unwrap_or("");
+            profiles::mismatch_note(&format!("{d} {stem}"), &format!("{} {} {}", p.make_model, p.info, p.name))
+        });
+        if let Some(m) = &mismatch {
+            ui.add_space(-6.0);
+            style::note(ui, m, style::WARN, 16.0, false);
+        }
         let ctx = ui.ctx().clone();
         if let Some(p) = pick {
             self.set_profile(&ctx, p, true);
@@ -1049,6 +1060,8 @@ impl App {
             });
         }
         let src = match self.img.as_ref().and_then(|i| i.icc.as_ref()) {
+            _ if self.img.as_ref().and_then(|i| i.note.as_deref()) == Some(crate::source::DAMAGED) => "Photo: damaged color information, treated as sRGB".into(),
+            _ if self.img.as_ref().is_some_and(|i| i.note.is_some()) => self.img.as_ref().and_then(|i| i.note.clone()).unwrap_or_default(),
             Some(d) => format!("Photo: {}", color::profile_description(d).unwrap_or_else(|| "embedded profile".into())),
             None if self.img.is_some() => "Photo: untagged, treated as sRGB".into(),
             None => "Photo: –".into(),
