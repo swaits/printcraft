@@ -50,20 +50,113 @@ pub fn mismatch_note(profile_name: &str, printer_name: &str) -> Option<String> {
     Some(format!("Made for a {}: colors may be off.", p[0].to_uppercase()))
 }
 
-/// Validate `src` and copy it into `dir`; returns the new path.
-pub fn add(src: &Path, dir: &Path) -> Result<PathBuf, String> {
-    let data = std::fs::read(src).map_err(|e| format!("Could not read that file: {e}"))?;
-    validate(&data)?;
+/// The source color space a profile in a family was made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    Srgb,
+    AdobeRgb,
+    DisplayP3,
+}
+
+impl Space {
+    pub fn label(self) -> &'static str {
+        match self {
+            Space::Srgb => "sRGB",
+            Space::AdobeRgb => "Adobe RGB",
+            Space::DisplayP3 => "Display P3",
+        }
+    }
+    fn from_token(t: &str) -> Option<Space> {
+        let t: String = t.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        match t.as_str() {
+            "srgb" => Some(Space::Srgb),
+            "adobergb" => Some(Space::AdobeRgb),
+            "displayp3" | "p3" => Some(Space::DisplayP3),
+            _ => None,
+        }
+    }
+}
+
+/// Common name and source space of a profile that looks like one member of a family: its description ends in
+/// "@<space>", else its file name ends in _srgb, _adobergb or _p3.
+pub fn family_part(desc: &str, stem: &str) -> Option<(String, Space)> {
+    if let Some((name, tok)) = desc.rsplit_once('@')
+        && let Some(sp) = Space::from_token(tok)
+    {
+        return Some((name.trim().to_string(), sp));
+    }
+    let (name, tok) = stem.rsplit_once(['_', '-', ' '])?;
+    Some((name.to_string(), Space::from_token(tok)?))
+}
+
+/// Per profile (given as description and file stem): `Some((common name, space))` when at least two profiles share
+/// the common name with different spaces, else `None` (a single profile is never a family).
+pub fn group(items: &[(String, String)]) -> Vec<Option<(String, Space)>> {
+    let parts: Vec<_> = items.iter().map(|(d, s)| family_part(d, s)).collect();
+    parts
+        .iter()
+        .map(|p| {
+            let (n, sp) = p.as_ref()?;
+            parts.iter().flatten().any(|(n2, sp2)| n2.eq_ignore_ascii_case(n) && sp2 != sp).then(|| (n.clone(), *sp))
+        })
+        .collect()
+}
+
+/// The profile to use for index `i`: itself when it is not in a family, else the member made for the photo's space
+/// (`photo_icc`, none = sRGB), see `source::best_space`.
+pub fn pick(fams: &[Option<(String, Space)>], i: usize, photo_icc: Option<&[u8]>) -> usize {
+    let Some(Some((name, _))) = fams.get(i) else { return i };
+    let members: Vec<(usize, Space)> = fams.iter().enumerate().filter_map(|(j, f)| f.as_ref().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, s)| (j, *s))).collect();
+    let want = crate::source::best_space(photo_icc, &members.iter().map(|m| m.1).collect::<Vec<_>>());
+    members.iter().find(|m| m.1 == want).map(|m| m.0).unwrap_or(i)
+}
+
+/// For each scanned profile: the name to show (a family's common name, else its own description) and its family part.
+pub fn describe_all(list: &[(String, PathBuf)]) -> (Vec<String>, Vec<Option<(String, Space)>>) {
+    let descs: Vec<String> = list.iter().map(|(_, p)| std::fs::read(p).map(|d| description(&d, p)).unwrap_or_default()).collect();
+    let items: Vec<_> = descs.iter().zip(list).map(|(d, (s, _))| (d.clone(), s.clone())).collect();
+    let fams = group(&items);
+    let shown = descs.iter().zip(&fams).map(|(d, f)| f.as_ref().map(|(n, _)| n.clone()).unwrap_or_else(|| d.clone())).collect();
+    (shown, fams)
+}
+
+fn copy_in(data: &[u8], src: &Path, dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let stem = src.file_stem().unwrap_or_default().to_string_lossy().to_string();
     let ext = src.extension().and_then(|e| e.to_str()).filter(|e| matches!(e.to_lowercase().as_str(), "icc" | "icm")).unwrap_or("icc").to_string();
     let mut dest = dir.join(format!("{stem}.{ext}"));
     let mut n = 2;
-    while dest.exists() && std::fs::read(&dest).ok().as_deref() != Some(&data) {
+    while dest.exists() && std::fs::read(&dest).ok().as_deref() != Some(data) {
         dest = dir.join(format!("{stem}-{n}.{ext}"));
         n += 1;
     }
-    std::fs::write(&dest, &data).map_err(|e| e.to_string())?;
+    std::fs::write(&dest, data).map_err(|e| e.to_string())?;
+    Ok(dest)
+}
+
+/// Validate `src` and copy it into `dir`, together with its siblings (the same printer and paper made for other source
+/// color spaces) found beside it; returns the new path of `src`.
+pub fn add(src: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let data = std::fs::read(src).map_err(|e| format!("Could not read that file: {e}"))?;
+    validate(&data)?;
+    let dest = copy_in(&data, src, dir)?;
+    let stem = src.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    if let Some((name, sp)) = family_part(&description(&data, src), &stem)
+        && let Some(folder) = src.parent()
+    {
+        for e in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let p = e.path();
+            let is_icc = p.extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x.to_lowercase().as_str(), "icc" | "icm"));
+            if !is_icc || p == src {
+                continue;
+            }
+            let Some(d) = std::fs::read(&p).ok().filter(|d| validate(d).is_ok()) else { continue };
+            let st = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+            if family_part(&description(&d, &p), &st).is_some_and(|(n, s)| n.eq_ignore_ascii_case(&name) && s != sp) {
+                copy_in(&d, &p, dir)?;
+            }
+        }
+    }
     Ok(dest)
 }
 
@@ -95,5 +188,70 @@ mod tests {
         assert!(add(&f, &dir.join("out")).is_err());
         assert!(!dir.join("out").exists() || std::fs::read_dir(dir.join("out")).unwrap().count() == 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fixture(n: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(n)
+    }
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pc-fam-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn wide(p: color::Primaries) -> Vec<u8> {
+        color::rgb_profile_bytes(p, color::Curve::Srgb).unwrap()
+    }
+
+    #[test]
+    fn three_zygomatic_profiles_form_one_family_and_add_imports_siblings() {
+        let (src, dir) = (scratch("src"), scratch("dir"));
+        for n in ["srgb", "adobergb", "p3"] {
+            std::fs::copy(fixture(&format!("Canon_Selphy_CP1200_{n}.icc")), src.join(format!("Canon_Selphy_CP1200_{n}.icc"))).unwrap();
+        }
+        std::fs::write(src.join("junk.icc"), b"not a profile").unwrap();
+        let dest = add(&src.join("Canon_Selphy_CP1200_adobergb.icc"), &dir).unwrap();
+        assert_eq!(dest.file_name().unwrap(), "Canon_Selphy_CP1200_adobergb.icc");
+        let list = crate::app::scan_profiles(&dir);
+        assert_eq!(list.len(), 3, "siblings imported, junk file not: {list:?}");
+        let (shown, fams) = describe_all(&list);
+        assert!(shown.iter().all(|s| s == "Canon_Selphy_CP1200"), "{shown:?}");
+        let spaces: Vec<_> = fams.iter().map(|f| f.as_ref().unwrap().1).collect();
+        assert_eq!(spaces, [Space::AdobeRgb, Space::DisplayP3, Space::Srgb]);
+        // the stem fallback agrees with the description
+        assert_eq!(family_part("x", "Canon_Selphy_CP1200_p3"), Some(("Canon_Selphy_CP1200".into(), Space::DisplayP3)));
+        let _ = (std::fs::remove_dir_all(src), std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn each_photo_space_picks_its_member_and_old_settings_still_resolve() {
+        let dir = scratch("pick");
+        let src = scratch("pick-src");
+        for n in ["srgb", "adobergb", "p3"] {
+            std::fs::copy(fixture(&format!("Canon_Selphy_CP1200_{n}.icc")), src.join(format!("Canon_Selphy_CP1200_{n}.icc"))).unwrap();
+        }
+        add(&src.join("Canon_Selphy_CP1200_srgb.icc"), &dir).unwrap();
+        let list = crate::app::scan_profiles(&dir);
+        let (_, fams) = describe_all(&list);
+        let stem_of = |i: usize| list[i].0.clone();
+        let old = list.iter().position(|(s, _)| s == "Canon_Selphy_CP1200_srgb").unwrap(); // what an old printers.toml names
+        let chosen = |icc: Option<Vec<u8>>| stem_of(pick(&fams, old, icc.as_deref()));
+        assert_eq!(chosen(None), "Canon_Selphy_CP1200_srgb", "untagged = sRGB");
+        assert_eq!(chosen(Some(wide(color::REC709))), "Canon_Selphy_CP1200_srgb");
+        assert_eq!(chosen(color::rgb_profile_bytes(color::ADOBE_RGB, color::Curve::Gamma(563.0 / 256.0))), "Canon_Selphy_CP1200_adobergb", "EXIF R03 photo");
+        assert_eq!(chosen(Some(wide(color::ADOBE_RGB))), "Canon_Selphy_CP1200_adobergb");
+        assert_eq!(chosen(Some(wide(color::P3))), "Canon_Selphy_CP1200_p3");
+        let bt = chosen(Some(wide(color::BT2020)));
+        let pro = chosen(color::rgb_profile_bytes(color::PROPHOTO, color::Curve::Gamma(1.8)));
+        eprintln!("BT.2020 -> {bt}, ProPhoto -> {pro}");
+        assert_eq!(bt, "Canon_Selphy_CP1200_adobergb", "BT.2020 overlaps Adobe RGB more than P3");
+        assert_eq!(pro, "Canon_Selphy_CP1200_adobergb");
+        // any member selects the family
+        assert_eq!(stem_of(pick(&fams, list.iter().position(|(s, _)| s.ends_with("_p3")).unwrap(), None)), "Canon_Selphy_CP1200_srgb");
+        // a lone profile is not a family and is never swapped
+        let lone = vec![("Canon_Selphy_CP1200_srgb".to_string(), "Canon_Selphy_CP1200_srgb".to_string())];
+        assert_eq!(group(&lone), vec![None]);
+        assert_eq!(pick(&[None], 0, Some(&wide(color::P3))), 0);
+        let _ = (std::fs::remove_dir_all(src), std::fs::remove_dir_all(dir));
     }
 }

@@ -62,6 +62,9 @@ pub struct App {
     crop: Crop,
     profiles: Vec<(String, PathBuf)>,
     prof_desc: Vec<String>,
+    /// Family part of each profile (see `profiles::group`) and the profile in use for the current photo.
+    fams: Vec<Option<(String, profiles::Space)>>,
+    member: Option<usize>,
     /// Index into `profiles`; `None` is the printer's own color.
     profile: Option<usize>,
     store: Store,
@@ -148,7 +151,7 @@ impl App {
         let display_icc = crate::display::resolve();
         let mut app = App {
             tx, rx, img: None, rot: 0, proxy: None, path: None, color_gen: 0, plan_dirty: false, disp_dirty: false, shown_proof: false, printers: vec![], searching: false, usb_hint: None, sel: None, caps: None, media_idx: 0,
-            size: Size::Full, whole: false, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], profile: None, store: Store::load(&settings::default_path()), store_path: settings::default_path(), prefs_dirty: false, user_picked: false, calib_open: false, calib_edit: [0.0; 4], calib_bleed: settings::Calibration::BLEED_MM, shot_calib: std::env::var_os("PRINTCRAFT_SHOT_CALIB").is_some(), printer_icc: None, plan: None,
+            size: Size::Full, whole: false, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], fams: vec![], member: None, profile: None, store: Store::load(&settings::default_path()), store_path: settings::default_path(), prefs_dirty: false, user_picked: false, calib_open: false, calib_edit: [0.0; 4], calib_bleed: settings::Calibration::BLEED_MM, shot_calib: std::env::var_os("PRINTCRAFT_SHOT_CALIB").is_some(), printer_icc: None, plan: None,
             soft_proof: false, display_icc, tex: None, busy: None, status: String::new(),
             usb_seen: 0,
             usb_poll: std::time::Instant::now(),
@@ -333,7 +336,7 @@ impl App {
 
     fn rescan_profiles(&mut self) {
         self.profiles = scan_profiles(&profile_dir());
-        self.prof_desc = self.profiles.iter().map(|(_, p)| std::fs::read(p).map(|d| profiles::description(&d, p)).unwrap_or_default()).collect();
+        (self.prof_desc, self.fams) = profiles::describe_all(&self.profiles);
     }
 
     /// Key under which this paper's profile is remembered (with the paper type when the printer reports one).
@@ -361,13 +364,19 @@ impl App {
 
     fn set_profile(&mut self, ctx: &egui::Context, idx: Option<usize>, remember: bool) {
         self.profile = idx;
-        self.printer_icc = idx.and_then(|i| self.profiles.get(i)).and_then(|(n, p)| std::fs::read(p).ok().map(|d| (n.clone(), d))).filter(|(_, d)| color::is_rgb(d));
+        self.use_member();
         if remember && let (Some(k), Some(pk)) = (self.cur_key(), self.paper_key(true)) {
             let file = idx.and_then(|i| self.profiles.get(i)).and_then(|(_, p)| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             self.store.printers.entry(k).or_default().profiles.insert(pk, file);
             self.prefs_dirty = true;
         }
         self.refresh_color(ctx, true, false);
+    }
+
+    /// Load the profile in use: the selected one, or for a family the member made for this photo's color space.
+    fn use_member(&mut self) {
+        self.member = self.profile.map(|i| profiles::pick(&self.fams, i, self.img.as_ref().and_then(|i| i.icc.as_deref())));
+        self.printer_icc = self.member.and_then(|i| self.profiles.get(i)).and_then(|(n, p)| std::fs::read(p).ok().map(|d| (n.clone(), d))).filter(|(_, d)| color::is_rgb(d));
     }
 
     /// Everything about the sheet except the profile, remembered for this printer.
@@ -481,6 +490,7 @@ impl App {
                             }
                             self.img = Some(i);
                             self.proxy = Some(p);
+                            self.use_member();
                             self.path = Some(path);
                             self.rot = 0;
                             self.crop = Crop::default();
@@ -1026,7 +1036,11 @@ impl App {
                     pick = Some(None);
                 }
                 for (i, d) in self.prof_desc.iter().enumerate() {
-                    if ui.selectable_label(self.profile == Some(i), d).clicked() {
+                    let same = |j: usize| matches!((&self.fams[i], &self.fams[j]), (Some(a), Some(b)) if a.0.eq_ignore_ascii_case(&b.0));
+                    if (0..i).any(same) {
+                        continue; // a family is listed once
+                    }
+                    if ui.selectable_label(self.profile.is_some_and(|j| j == i || same(j)), d).clicked() {
                         pick = Some(Some(i));
                     }
                 }
@@ -1059,6 +1073,10 @@ impl App {
                 c2.request_repaint();
             });
         }
+        let version = match (self.member.and_then(|m| self.fams.get(m)), self.img.is_some()) {
+            (Some(Some((_, sp))), true) => format!(" · using the {} version", sp.label()),
+            _ => String::new(),
+        };
         let src = match self.img.as_ref().and_then(|i| i.icc.as_ref()) {
             _ if self.img.as_ref().and_then(|i| i.note.as_deref()) == Some(crate::source::DAMAGED) => "Photo: damaged color information, treated as sRGB".into(),
             _ if self.img.as_ref().is_some_and(|i| i.note.is_some()) => self.img.as_ref().and_then(|i| i.note.clone()).unwrap_or_default(),
@@ -1074,7 +1092,7 @@ impl App {
         ui.add_space(-6.0);
         ui.spacing_mut().item_spacing.y = 2.0;
         style::note(ui, &status, style::FG2, 16.0, false);
-        style::note(ui, &src, style::LABEL, 16.0, false);
+        style::note(ui, &format!("{src}{version}"), style::LABEL, 16.0, false);
         ui.spacing_mut().item_spacing.y = style::GAP;
         if self.caps_ref().and_then(cups::pick_format) == Some("image/jpeg") {
             style::note(ui, "This printer only accepts JPEG; sending quality 98.", style::LABEL, 16.0, false);

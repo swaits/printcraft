@@ -191,11 +191,14 @@ pub fn dry_run_cli(photo: &str, printer: &str, out: &str, size: Option<&str>) ->
     let pk = format!("{}x{}", m.w, m.h);
     let typed = caps.ready_type.as_ref().filter(|_| caps.ready == Some((m.w, m.h))).map(|t| format!("{pk}|{t}"));
     let profiles = crate::app::scan_profiles(&crate::app::profile_dir());
-    let file = match [typed, Some(pk)].into_iter().flatten().find_map(|k| prefs.profiles.get(&k).cloned()) {
+    let (_, fams) = crate::profiles::describe_all(&profiles);
+    let chosen = match [typed, Some(pk)].into_iter().flatten().find_map(|k| prefs.profiles.get(&k).cloned()) {
         Some(f) if f.is_empty() => None,
-        Some(f) => profiles.iter().find(|(_, p)| p.file_name().is_some_and(|n| n.to_string_lossy() == f)).map(|(_, p)| p.clone()),
-        None => found.as_ref().and_then(|p| crate::app::match_profile(&profiles, p)).map(|i| profiles[i].1.clone()),
+        Some(f) => profiles.iter().position(|(_, p)| p.file_name().is_some_and(|n| n.to_string_lossy() == f)),
+        None => found.as_ref().and_then(|p| crate::app::match_profile(&profiles, p)),
     };
+    // a family: the member made for this photo's color space
+    let file = chosen.map(|i| profiles[crate::profiles::pick(&fams, i, img.icc.as_deref())].1.clone());
     let icc = file.as_ref().and_then(|f| std::fs::read(f).ok()).filter(|d| crate::color::is_rgb(d));
     let name = std::path::Path::new(photo).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
     let d = dry_run(&img, &uri, &caps, &prefs, icc.as_deref(), size, &name)?;

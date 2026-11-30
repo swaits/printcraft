@@ -69,6 +69,7 @@ would receive and prints the job attributes; nothing is sent. The last printer a
    6 CIEDE2000 away from the original, after the original has had the same black point compensation (so shadows that
    are merely darker than the printer's black do not count). The UI shows which intent was used and why.
    Without a profile: converted to sRGB and labelled "Driver color (no printer profile)".
+   When a vendor ships one profile per source color space for the same printer and paper (descriptions ending "@sRGB", "@Adobe RGB", "@Display P3"), they are added together, shown as one profile, and the member made for the photo's space is used (otherwise the smallest space containing the photo's gamut, else the one overlapping it most).
 4. Quantized to 8 bit only at the very end, with error-diffusion dithering, and sent as sRGB (what IPP Everywhere
    printers expect; a printer profile characterizes "RGB sent, what prints").
 5. Soft proof previews source -> printer profile (the intent the print will use, with black point compensation) ->

@@ -96,3 +96,64 @@ pub fn settle(mut img: Image, gray: bool) -> Image {
     img
 }
 
+
+type Tri = [(f64, f64); 3];
+
+/// Red, green and blue primaries of a matrix profile as xy chromaticities (D50-adapted, the same way for every profile).
+fn primaries_xy(icc: &[u8]) -> Option<Tri> {
+    use lcms2::{Tag, TagSignature::*};
+    let p = Profile::new_icc(icc).ok()?;
+    let xy = |t| match p.read_tag(t) {
+        Tag::CIEXYZ(v) => Some((v.X / (v.X + v.Y + v.Z), v.Y / (v.X + v.Y + v.Z))),
+        _ => None,
+    };
+    Some([xy(RedColorantTag)?, xy(GreenColorantTag)?, xy(BlueColorantTag)?])
+}
+
+fn area(t: &Tri) -> f64 {
+    ((t[1].0 - t[0].0) * (t[2].1 - t[0].1) - (t[2].0 - t[0].0) * (t[1].1 - t[0].1)) / 2.0
+}
+
+/// Distance of `p` inside edge a->b of a counter-clockwise triangle (negative = outside).
+fn side(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    (dx * (p.1 - a.1) - dy * (p.0 - a.0)) / dx.hypot(dy)
+}
+
+/// Area of the overlap of two triangles (Sutherland-Hodgman clip of `s` by `c`).
+fn overlap(s: &Tri, c: &Tri) -> f64 {
+    let mut poly: Vec<(f64, f64)> = s.to_vec();
+    for k in 0..3 {
+        let (a, b) = (c[k], c[(k + 1) % 3]);
+        let input = std::mem::take(&mut poly);
+        for j in 0..input.len() {
+            let (p, q) = (input[j], input[(j + 1) % input.len()]);
+            let (sp, sq) = (side(a, b, p), side(a, b, q));
+            if sp >= 0.0 {
+                poly.push(p);
+            }
+            if (sp >= 0.0) != (sq >= 0.0) {
+                let t = sp / (sp - sq);
+                poly.push((p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1)));
+            }
+        }
+    }
+    (0..poly.len()).map(|i| (poly[i].0 * poly[(i + 1) % poly.len()].1 - poly[(i + 1) % poly.len()].0 * poly[i].1) / 2.0).sum::<f64>().abs()
+}
+
+/// Which of the source spaces `have` a photo should use. The photo's primaries (none = sRGB) are compared with each
+/// space's: the smallest space that still contains them wins (sRGB photo -> sRGB, Adobe RGB photo -> Adobe RGB, P3 ->
+/// P3); when none contains them (BT.2020, ProPhoto, a profile without matrix colorants is treated as sRGB) the space
+/// that overlaps the photo's gamut most wins, which among Adobe RGB and P3 is the one losing the least of it.
+pub fn best_space(photo_icc: Option<&[u8]>, have: &[crate::profiles::Space]) -> crate::profiles::Space {
+    use crate::profiles::Space::*;
+    let tri = |p| color::rgb_profile_bytes(p, Curve::Srgb).and_then(|b| primaries_xy(&b)).expect("reference primaries");
+    let src = photo_icc.and_then(primaries_xy).unwrap_or_else(|| tri(REC709));
+    let cand = |s| tri(match s { Srgb => REC709, AdobeRgb => color::ADOBE_RGB, DisplayP3 => P3 });
+    let contains = |c: &Tri| src.iter().all(|&p| (0..3).all(|k| side(c[k], c[(k + 1) % 3], p) >= -0.006));
+    let scored: Vec<_> = have.iter().map(|&s| (s, cand(s))).collect();
+    if let Some((s, _)) = scored.iter().filter(|(_, c)| contains(c)).min_by(|a, b| area(&a.1).abs().total_cmp(&area(&b.1).abs())) {
+        return *s;
+    }
+    scored.iter().max_by(|a, b| overlap(&src, &a.1).total_cmp(&overlap(&src, &b.1))).map(|x| x.0).unwrap_or(Srgb)
+}
