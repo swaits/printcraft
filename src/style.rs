@@ -38,9 +38,9 @@ pub const ERROR: Color32 = Color32::from_rgb(0xe0, 0x8a, 0x80);
 /// Sidebar width, side padding, label column, control height, gap between rows.
 pub const SIDEBAR: f32 = 344.0;
 pub const PAD: f32 = 20.0;
-/// Sidebar scrollbar: its distance from the panel edge, and the gutter it takes (bar 6 + PAD between it and the controls).
-pub const BAR_EDGE: f32 = 4.0;
-pub const BAR_GUTTER: f32 = BAR_EDGE + 6.0 + PAD;
+/// Sidebar scrollbar: its width, and the gutter it takes (bar + PAD between it and the controls).
+pub const BAR_W: f32 = 6.0;
+pub const BAR_GUTTER: f32 = BAR_W + PAD;
 pub const LABEL_W: f32 = 84.0;
 pub const H: f32 = 30.0;
 pub const GAP: f32 = 10.0;

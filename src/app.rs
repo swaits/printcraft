@@ -651,7 +651,7 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let foot = egui::Frame::new().inner_margin(egui::Margin { left: 0, right: (style::BAR_GUTTER - style::BAR_EDGE) as i8, top: 16, bottom: 12 });
+        let foot = egui::Frame::new().inner_margin(egui::Margin { left: 0, right: style::BAR_GUTTER as i8, top: 16, bottom: 12 });
         egui::Panel::bottom("printbar").frame(foot).show_separator_line(false).show(ui, |ui| {
             let top = ui.max_rect().top() - 16.0;
             ui.painter().hline(ui.max_rect().x_range(), top + 0.5, Stroke::new(1.0, style::LINE));
@@ -691,10 +691,11 @@ impl App {
             }
         });
         // The scrollbar gets its own gutter (solid, not floating), always reserved so nothing shifts
-        // when it appears: controls end PAD (the left padding) before the bar, the bar sits BAR_EDGE
-        // from the panel edge, and the footer is inset by the same gutter so right edges line up.
+        // when it appears: controls end PAD (the left padding) before the bar, the bar sits in the
+        // panel's right padding, and the footer is inset by the same gutter so right edges line up.
         let sc = &mut ui.spacing_mut().scroll;
         *sc = egui::style::ScrollStyle::solid();
+        sc.bar_width = style::BAR_W;
         sc.bar_inner_margin = style::PAD;
         // The solid bar takes its colors from the visuals: a quiet grey handle on a slightly lighter track.
         let controls = ui.visuals().clone();
@@ -1035,7 +1036,7 @@ impl App {
         let mut pick: Option<Option<usize>> = None;
         let mut add = false;
         style::row(ui, "Profile", |ui| {
-            egui::ComboBox::from_id_salt("profile").width(ui.available_width()).icon(style::chevron_icon).selected_text(sel_name).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("profile").width(ui.available_width()).truncate().icon(style::chevron_icon).selected_text(sel_name).show_ui(ui, |ui| {
                 if ui.selectable_label(self.profile.is_none(), none).clicked() {
                     pick = Some(None);
                 }
@@ -1087,7 +1088,7 @@ impl App {
         };
         ui.add_space(-6.0);
         ui.spacing_mut().item_spacing.y = 2.0;
-        style::note(ui, &status, style::FG2, 16.0, false);
+        style::note(ui, &status, style::FG2, 30.0, true);
         style::note(ui, &src, style::LABEL, 16.0, false);
         ui.spacing_mut().item_spacing.y = style::GAP;
         if self.caps_ref().and_then(cups::pick_format) == Some("image/jpeg") {
@@ -1280,7 +1281,7 @@ impl eframe::App for App {
             self.calib_open = true;
         }
         self.calibration_window(&ctx);
-        let side = egui::Frame::new().fill(style::SIDE).inner_margin(egui::Margin { left: style::PAD as i8, right: style::BAR_EDGE as i8, top: 0, bottom: 0 }).stroke(Stroke::new(1.0, style::EDGE));
+        let side = egui::Frame::new().fill(style::SIDE).inner_margin(egui::Margin::symmetric(style::PAD as i8, 0)).stroke(Stroke::new(1.0, style::EDGE));
         egui::Panel::right("sidebar").exact_size(style::SIDEBAR).resizable(false).show_separator_line(false).frame(side).show(ui, |ui| self.sidebar(ui));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(style::PREVIEW)).show(ui, |ui| self.canvas(ui));
     }
