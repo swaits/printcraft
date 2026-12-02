@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PrintCraft
+GenericName=Photo Printing
+Comment=Color-managed photo printing via CUPS/IPP
+Exec=/usr/bin/printcraft %F
+Icon=printcraft
+Terminal=false
+Categories=Graphics;Photography;
+MimeType=image/png;image/jpeg;image/tiff;image/heic;image/heif;image/avif;
+StartupWMClass=printcraft

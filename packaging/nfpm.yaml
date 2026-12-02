@@ -1,0 +1,76 @@
+# nfpm config for PrintCraft .deb / .rpm / Arch packages.
+# Staged files are produced by scripts/package.sh into build/stage/.
+# libheif choice: the binary links libheif >= 1.21 (libheif-rs v1_21), which
+# Debian 12 (1.14) and Ubuntu 22.04 (1.12) do not ship. Instead of depending
+# on a distro libheif that is too old, package.sh bundles the libheif built
+# from source in the builder (plus its codec libs) under
+# /usr/lib/printcraft/ and gives the binary an RPATH there. The packages
+# therefore do not depend on libheif; only the always-available GUI/system
+# libs are declared. lcms2 is statically linked by the crate.
+name: printcraft
+arch: amd64
+platform: linux
+version: "${VERSION}"
+section: graphics
+priority: optional
+maintainer: "PrintCraft contributors"
+description: |
+  Simple, color-managed photo printing over IPP.
+  Finds CUPS queues and IPP Everywhere printers, reads paper sizes and
+  capabilities from the printer itself, and sends color-managed PWG/URF
+  or JPEG print data via IPP. HEIC/HEIF/AVIF photos are decoded by the
+  bundled libheif.
+homepage: https://github.com/swaits/printcraft
+license: MIT
+contents:
+  - src: ./build/stage/usr/bin/printcraft
+    dst: /usr/bin/printcraft
+    file_info:
+      mode: 0755
+  - src: ./build/stage/usr/lib/printcraft
+    dst: /usr/lib/printcraft
+    type: tree
+  - src: ./packaging/printcraft.desktop
+    dst: /usr/share/applications/printcraft.desktop
+  - src: ./assets/printcraft.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/printcraft.svg
+  - src: ./LICENSE
+    dst: /usr/share/licenses/printcraft/LICENSE
+overrides:
+  deb:
+    depends:
+      - libc6
+      - libgcc-s1
+      - libstdc++6
+      - libxkbcommon0
+      - libwayland-client0
+      - libx11-6
+      - libxcb1
+      - hicolor-icon-theme
+    recommends:
+      - cups
+      - printer-driver-gutenprint
+  rpm:
+    depends:
+      - glibc
+      - libgcc
+      - libstdc++
+      - libxkbcommon
+      - libwayland-client
+      - libX11
+      - libxcb
+      - hicolor-icon-theme
+    # nfpm rpm has no Recommends field mapping in all versions; cups is a
+    # runtime recommendation documented in README, not a hard dependency
+    # (PrintCraft also talks directly to IPP Everywhere printers).
+  archlinux:
+    depends:
+      - glibc
+      - gcc-libs
+      - libxkbcommon
+      - wayland
+      - libx11
+      - libxcb
+      - hicolor-icon-theme
+    # Recommended at run time (documented in README; the AUR PKGBUILD
+    # declares them as optdepends): cups, gutenprint.

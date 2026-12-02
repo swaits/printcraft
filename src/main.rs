@@ -68,6 +68,10 @@ fn chart_commands() -> bool {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("printcraft {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if chart_commands() {
         return Ok(());
     }

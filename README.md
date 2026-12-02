@@ -116,6 +116,10 @@ as PWG raster at canvas pixels (1248 x 1872) with `media`, `StpBorderless=True` 
 with `cupsfilter` (no printing) that such a page reaches the driver's spool pixel for pixel. `printcraft --ruler-chart OUT.png
 --canvas` writes the matching ruler chart (rulers from the card edge, inward 1..10 mm and outward -1..-5 mm).
 
+## Releases
+
+For x86_64 Linux, pushing a tag `v*` that matches the version in `Cargo.toml` builds four artifacts on GitHub and attaches them to a GitHub Release: an AppImage, a `.deb`, an `.rpm`, and an Arch `.pkg.tar.zst`. Locally the same build runs with `./scripts/package.sh` (needs Docker): it builds on Debian 12 for old-glibc compatibility, compiles libheif 1.23.7 from source (the `v1_21` bindings need libheif >= 1.21, which Debian 12 and Ubuntu 22.04 do not ship) and bundles that libheif under `/usr/lib/printcraft/`, so the packages have no libheif dependency; LittleCMS is statically linked. Recommended at run time: CUPS and Gutenprint (`cups` / `printer-driver-gutenprint` on Debian/Ubuntu, `gutenprint` on Arch). An AUR `printcraft-bin` package is prepared in [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD) (not published). `printcraft --version` prints the version and exits without opening a window.
+
 ## Build
 
 `cargo build --release` (needs a C compiler for the bundled LittleCMS, and libheif with its development files and pkg-config, e.g. `libheif` on Arch,

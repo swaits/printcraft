@@ -1,0 +1,23 @@
+pkgbase = printcraft-bin
+	pkgdesc = Simple, color-managed photo printing over IPP (prebuilt binary)
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/swaits/printcraft
+	arch = x86_64
+	license = MIT
+	depends = glibc
+	depends = gcc-libs
+	depends = libxkbcommon
+	depends = wayland
+	depends = libx11
+	depends = libxcb
+	depends = hicolor-icon-theme
+	optdepends = cups: CUPS queue discovery and printing
+	optdepends = gutenprint: Gutenprint printer drivers (e.g. Canon SELPHY)
+	provides = printcraft
+	conflicts = printcraft
+	options = !debug
+	source_x86_64 = https://github.com/swaits/printcraft/releases/download/v0.1.0/printcraft_0.1.0_amd64.deb
+	sha256sums_x86_64 = SKIP
+
+pkgname = printcraft-bin

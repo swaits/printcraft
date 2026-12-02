@@ -1,0 +1,25 @@
+# Maintainer: PrintCraft contributors
+pkgname=printcraft-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Simple, color-managed photo printing over IPP (prebuilt binary)"
+arch=('x86_64')
+url="https://github.com/swaits/printcraft"
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'libxkbcommon' 'wayland' 'libx11' 'libxcb' 'hicolor-icon-theme')
+options=('!debug')
+optdepends=('cups: CUPS queue discovery and printing'
+            'gutenprint: Gutenprint printer drivers (e.g. Canon SELPHY)')
+provides=('printcraft')
+conflicts=('printcraft')
+source_x86_64=("https://github.com/swaits/printcraft/releases/download/v${pkgver}/printcraft_${pkgver}_amd64.deb")
+sha256sums_x86_64=('SKIP')
+
+package() {
+  bsdtar -xf "${srcdir}/printcraft_${pkgver}_amd64.deb" -C "${srcdir}"
+  bsdtar -xf "${srcdir}/data.tar.zst" -C "${pkgdir}" 2>/dev/null \
+    || bsdtar -xf "${srcdir}/data.tar.xz" -C "${pkgdir}" \
+    || bsdtar -xf "${srcdir}/data.tar.gz" -C "${pkgdir}"
+  install -Dm644 "${pkgdir}/usr/share/licenses/printcraft/LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

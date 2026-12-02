@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4.2.2
+
+      - name: Check tag matches Cargo.toml
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "tag=$tag cargo=$cargo_version"
+          if [ "$tag" != "$cargo_version" ]; then
+            echo "tag v$tag does not match Cargo.toml version $cargo_version" >&2
+            exit 1
+          fi
+          echo "VERSION=$cargo_version" >> "$GITHUB_ENV"
+
+      - name: Build all packages (Docker, Debian 12 builder)
+        run: ./scripts/package.sh
+        env:
+          VERSION: ${{ env.VERSION }}
+
+      - name: Smoke test artifacts
+        shell: bash
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" debian:12 bash -eu -c '
+            apt-get update -qq && apt-get install -y -qq ./dist/printcraft_*_amd64.deb
+            printcraft --version'
+          docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:22.04 bash -eu -c '
+            apt-get update -qq && apt-get install -y -qq libfuse2 || true
+            /dist/PrintCraft-*-x86_64.AppImage --appimage-extract-and-run --version'
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2.3.2
+        with:
+          files: |
+            dist/printcraft_*_amd64.deb
+            dist/printcraft-*-1.x86_64.rpm
+            dist/printcraft-*-1-x86_64.pkg.tar.zst
+            dist/PrintCraft-*-x86_64.AppImage
+          generate_release_notes: true
