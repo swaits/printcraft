@@ -13,7 +13,7 @@ optdepends=('cups: CUPS queue discovery and printing'
 provides=('printcraft')
 conflicts=('printcraft')
 source_x86_64=("https://github.com/swaits/printcraft/releases/download/v${pkgver}/printcraft_${pkgver}_amd64.deb")
-sha256sums_x86_64=('SKIP')
+sha256sums_x86_64=('f51743f1285200001df43e7ef4afd07b0cc2e237918c952411bc6ceb4f9f8db5')
 
 package() {
   bsdtar -xf "${srcdir}/printcraft_${pkgver}_amd64.deb" -C "${srcdir}"

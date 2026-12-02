@@ -18,6 +18,6 @@ pkgbase = printcraft-bin
 	conflicts = printcraft
 	options = !debug
 	source_x86_64 = https://github.com/swaits/printcraft/releases/download/v0.1.0/printcraft_0.1.0_amd64.deb
-	sha256sums_x86_64 = SKIP
+	sha256sums_x86_64 = f51743f1285200001df43e7ef4afd07b0cc2e237918c952411bc6ceb4f9f8db5
 
 pkgname = printcraft-bin
