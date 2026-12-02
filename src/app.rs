@@ -67,7 +67,7 @@ pub struct App {
     /// Family part of each profile (see `profiles::group`) and the profile in use for the current photo.
     fams: Vec<Option<(String, profiles::Space)>>,
     member: Option<usize>,
-    /// Index into `profiles`; `None` is the printer's own color.
+    /// Index into `profiles`; `None` sends standard sRGB colors.
     profile: Option<usize>,
     store: Store,
     store_path: PathBuf,
@@ -958,7 +958,7 @@ impl App {
         ui.painter().rect_filled(block, 8, style::WELL);
         ui.scope_builder(egui::UiBuilder::new().max_rect(block.shrink(10.0)), |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            let txt = note.unwrap_or(if self.img.is_some() { "Your photo has the same shape as this print." } else { "Open a photo to see how it fits this print." });
+            let txt = note.unwrap_or(if self.img.is_some() { "Your photo already fits this print." } else { "Open a photo to see how it fits this print." });
             ui.add(egui::Label::new(RichText::new(txt).size(12.5).color(if note.is_some() { style::FG } else { style::LABEL })).truncate());
             ui.add_enabled_ui(note.is_some(), |ui| {
                 if style::segmented(ui, &mut self.whole, &[(false, "Crop to fill"), (true, "Show the whole photo")]) {
@@ -1043,7 +1043,7 @@ impl App {
 
     fn section_color(&mut self, ui: &mut egui::Ui) {
         Self::group(ui, "Color", "", style::LABEL);
-        let none = "None (printer's own color)";
+        let none = "None (standard sRGB)";
         let sel_name = self.profile.and_then(|i| self.prof_desc.get(i).cloned()).unwrap_or_else(|| none.into());
         let mut pick: Option<Option<usize>> = None;
         let mut add = false;
@@ -1111,7 +1111,7 @@ impl App {
         style::note(ui, &format!("{src}{version}"), style::LABEL, 16.0, false);
         ui.spacing_mut().item_spacing.y = style::GAP;
         if self.caps_ref().and_then(cups::pick_format) == Some("image/jpeg") {
-            style::note(ui, "This printer only accepts JPEG; sending quality 98.", style::LABEL, 16.0, false);
+            style::note(ui, "This printer only accepts JPEG; sending quality 100.", style::LABEL, 16.0, false);
         }
         let has = self.printer_icc.is_some();
         style::row(ui, "Soft proof", |ui| {
@@ -1411,6 +1411,45 @@ mod tests {
                 assert!(page.max.x <= pane_right && page.min.x >= 0.0 && page.min.y >= 0.0 && page.max.y <= win.1, "{size} at {win:?}: page {page:?} leaves the preview pane");
                 assert!(text_right <= win.0 - style::PAD, "{size} at {win:?}: sidebar text reaches x={text_right}, past the window edge {}", win.0 - style::PAD);
             }
+        }
+    }
+
+    /// Runs the real UI headless and returns every text drawn in the sidebar as (text, rect), plus the sidebar's left edge.
+    fn sidebar_texts(size: &str, img: (usize, usize), win: (f32, f32)) -> (Vec<(String, egui::Rect)>, f32) {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, None);
+        app.headless();
+        (app.tx, app.rx) = channel();
+        let caps = selphy_caps();
+        app.media_idx = caps.media.iter().position(|m| m.label == "4 × 6 in").unwrap();
+        app.caps = Some(Ok(caps));
+        app.img = Some(Arc::new(Image { w: img.0, h: img.1, rgb: vec![], icc: None, note: None }));
+        app.size = Size::from_key(size).unwrap();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut texts = vec![];
+        for i in 0..4 {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(win.0, win.1))), time: Some(i as f64 * 0.1), focused: true, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(&mut app, ui, &mut frame));
+            out.textures_delta.clear();
+            texts = out.shapes.iter().filter_map(|c| if let egui::epaint::Shape::Text(t) = &c.shape { Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))) } else { None }).filter(|(_, r)| r.min.x >= win.0 - style::SIDEBAR).collect();
+        }
+        (texts, win.0 - style::SIDEBAR)
+    }
+
+    /// The sidebar's plain-language texts fit untruncated, and the shape note does not change the sidebar's height.
+    #[test]
+    fn sidebar_notes_are_whole_and_the_shape_note_keeps_the_height() {
+        for win in [(1320.0, 825.0), (1600.0, 1000.0)] {
+            let (same, left) = sidebar_texts("full", (6000, 4000), win);
+            let (diff, _) = sidebar_texts("full", (4000, 4000), win);
+            let find = |texts: &[(String, egui::Rect)], pre: &str| texts.iter().find(|(t, _)| t.starts_with(pre)).cloned();
+            let (t, r) = find(&same, "Your photo already fits").unwrap_or_else(|| panic!("same-shape note missing at {win:?}: {:?}", same.iter().map(|x| &x.0).collect::<Vec<_>>()));
+            assert!(!t.contains('…') && r.min.x >= left && r.max.x <= win.0 - style::PAD, "{t:?} at {win:?}: {r:?}");
+            let (t, r) = find(&same, "None (standard sRGB)").unwrap_or_else(|| panic!("no-profile label missing at {win:?}: {:?}", same.iter().map(|x| &x.0).collect::<Vec<_>>()));
+            assert!(!t.contains('…') && r.min.x >= left && r.max.x <= win.0 - style::PAD, "{t:?} at {win:?}: {r:?}");
+            let bottom = |texts: &[(String, egui::Rect)]| texts.iter().map(|(_, r)| r.max.y).fold(0.0, f32::max);
+            assert_eq!(bottom(&same), bottom(&diff), "sidebar height differs between same and different shape at {win:?}");
         }
     }
 }
