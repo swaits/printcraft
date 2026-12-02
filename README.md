@@ -4,7 +4,7 @@
 
 # PrintCraft
 
-Simple, color-managed photo printing for Linux — the colors come out right.
+Simple, color-managed photo printing for Linux.
 
 </div>
 
