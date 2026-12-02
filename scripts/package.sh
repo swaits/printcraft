@@ -64,7 +64,7 @@ in_builder bash -eu -c '
       cp -aL "$lib" "build/stage/usr/lib/printcraft/$base"
       for dep in $(ldd "build/stage/usr/lib/printcraft/$base" 2>/dev/null | sed -E -n "s/.*=> (\/[^ ]+).*/\1/p"); do
         case $(basename "$dep") in
-          libheif*|libde265*|libx265*|libaom*|libdav1d*|libsharpyuv*|libwebp*|libnuma*) next="$next $dep";;
+          libheif*|libde265*|libaom*|libdav1d*|libsharpyuv*|libwebp*|libnuma*) next="$next $dep";;
         esac
       done
     done

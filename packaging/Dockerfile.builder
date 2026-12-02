@@ -13,7 +13,7 @@ ENV DEBIAN_FRONTEND=noninteractive CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential pkg-config cmake ninja-build curl git ca-certificates \
       patchelf file desktop-file-utils \
-      libde265-dev libx265-dev libaom-dev libdav1d-dev libwebp-dev \
+      libde265-dev libaom-dev libdav1d-dev libwebp-dev \
       libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
       libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
       libgl1-mesa-dev libegl1-mesa-dev \
@@ -24,7 +24,7 @@ RUN curl -fsSL "https://github.com/strukturag/libheif/releases/download/v${LIBHE
     && tar -xzf /tmp/libheif.tar.gz -C /tmp \
     && cmake -S "/tmp/libheif-${LIBHEIF_VERSION}" -B /tmp/libheif-build -G Ninja \
          -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
-         -DWITH_LIBDE265=ON -DWITH_X265=ON -DWITH_AOM_DECODER=ON -DWITH_AOM_ENCODER=ON \
+         -DWITH_LIBDE265=ON -DWITH_X265=OFF -DWITH_AOM_DECODER=ON -DWITH_AOM_ENCODER=OFF \
          -DWITH_DAV1D=ON -DWITH_RAV1E=OFF -DWITH_SvtEnc=OFF -DWITH_EXAMPLES=OFF \
          -DWITH_GDK_PIXBUF=OFF -DENABLE_PLUGIN_LOADING=ON \
     && cmake --build /tmp/libheif-build -j "$(nproc)" \
