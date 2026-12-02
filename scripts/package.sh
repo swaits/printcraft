@@ -27,7 +27,7 @@ echo "==> PrintCraft $VERSION (x86_64 Linux)"
 
 BUILDER_IMAGE="${BUILDER_IMAGE:-printcraft-builder:local}"
 OUT="$ROOT/dist"
-mkdir -p "$OUT"
+mkdir -p "$OUT" "$ROOT/build/home" "$ROOT/build/cargo-home"
 
 echo "==> Building builder image (Debian 12, libheif from source)"
 docker build -f packaging/Dockerfile.builder -t "$BUILDER_IMAGE" .
@@ -35,7 +35,9 @@ docker build -f packaging/Dockerfile.builder -t "$BUILDER_IMAGE" .
 # Runs a command in the builder with the worktree mounted at /work.
 # CARGO_TARGET_DIR stays inside the worktree (target/).
 in_builder() {
-  docker run --rm -v "$ROOT:/work" -w /work \
+  # Run as the calling user so target/, build/ and dist/ stay owned by them.
+  docker run --rm -v "$ROOT:/work" -w /work --user "$(id -u):$(id -g)" \
+    -e HOME=/work/build/home -e CARGO_HOME=/work/build/cargo-home \
     -e CARGO_TARGET_DIR=/work/target -e VERSION="$VERSION" \
     "$BUILDER_IMAGE" "$@"
 }
