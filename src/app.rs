@@ -36,6 +36,8 @@ enum Msg {
 pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
+    /// Where the paper was drawn last frame (the sidebar and this must never overlap).
+    page_rect: egui::Rect,
     /// Full-resolution photo as decoded; never touched until Print.
     img: Option<Arc<Image>>,
     /// Quarter turns clockwise applied on top of `img` (preview and layout use it; Print rotates the pixels).
@@ -150,7 +152,7 @@ impl App {
         let (tx, rx) = channel();
         let display_icc = crate::display::resolve();
         let mut app = App {
-            tx, rx, img: None, rot: 0, proxy: None, path: None, color_gen: 0, plan_dirty: false, disp_dirty: false, shown_proof: false, printers: vec![], searching: false, usb_hint: None, sel: None, caps: None, media_idx: 0,
+            tx, rx, page_rect: egui::Rect::NOTHING, img: None, rot: 0, proxy: None, path: None, color_gen: 0, plan_dirty: false, disp_dirty: false, shown_proof: false, printers: vec![], searching: false, usb_hint: None, sel: None, caps: None, media_idx: 0,
             size: Size::Full, whole: false, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], fams: vec![], member: None, profile: None, store: Store::load(&settings::default_path()), store_path: settings::default_path(), prefs_dirty: false, user_picked: false, calib_open: false, calib_edit: [0.0; 4], calib_bleed: settings::Calibration::BLEED_MM, shot_calib: std::env::var_os("PRINTCRAFT_SHOT_CALIB").is_some(), printer_icc: None, plan: None,
             soft_proof: false, display_icc, tex: None, busy: None, status: String::new(),
             usb_seen: 0,
@@ -759,7 +761,7 @@ impl App {
         let cur = self.sel.and_then(|i| self.printers.get(i)).map(|p| p.label()).unwrap_or_else(|| if self.searching { "Looking for printers…".into() } else { "No printer found".into() });
         let mut pick = None;
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("printer").width(ui.available_width() - style::H - 8.0).icon(style::chevron_icon).selected_text(cur).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("printer").width(ui.available_width() - style::H - 8.0).truncate().icon(style::chevron_icon).selected_text(cur).show_ui(ui, |ui| {
                 for (i, p) in self.printers.iter().enumerate() {
                     if ui.selectable_label(self.sel == Some(i), p.label()).clicked() {
                         pick = Some(i);
@@ -919,7 +921,7 @@ impl App {
         let cur = names.get(self.media_idx).cloned().unwrap_or_else(|| "–".into());
         let before = self.media_idx;
         style::row(ui, "Paper", |ui| {
-            egui::ComboBox::from_id_salt("media").width(ui.available_width()).icon(style::chevron_icon).selected_text(cur).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("media").width(ui.available_width()).truncate().icon(style::chevron_icon).selected_text(cur).show_ui(ui, |ui| {
                 for (i, n) in names.iter().enumerate() {
                     ui.selectable_value(&mut self.media_idx, i, n);
                 }
@@ -939,7 +941,7 @@ impl App {
         let cur = avail.iter().find(|a| a.0 == self.size).map(|a| name(a.0, a.1)).unwrap_or_default();
         let before = self.size;
         style::row(ui, "Print size", |ui| {
-            egui::ComboBox::from_id_salt("size").width(ui.available_width()).icon(style::chevron_icon).selected_text(cur).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("size").width(ui.available_width()).truncate().icon(style::chevron_icon).selected_text(cur).show_ui(ui, |ui| {
                 for (s, n) in &avail {
                     ui.selectable_value(&mut self.size, *s, name(*s, *n));
                 }
@@ -1139,6 +1141,7 @@ impl App {
         let under = 28.0 + style::H;
         let s = ((avail.width() * 0.72) / pw).min((avail.height() - 96.0 - under) / ph).max(0.05);
         let page = egui::Rect::from_center_size(avail.center() - egui::vec2(0.0, under / 2.0), egui::vec2(pw * s, ph * s));
+        self.page_rect = page;
         let resp = ui.interact(page, ui.make_persistent_id("page"), Sense::click_and_drag());
         let p = ui.painter_at(avail);
         p.add(egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(90) }.as_shape(page, 1));
@@ -1364,5 +1367,50 @@ mod tests {
         assert_eq!(mk("Canon_SELPHY_CP1500", "Canon SELPHY CP1500", "Canon X - Gutenprint").label(), "Canon SELPHY CP1500");
         assert_eq!(mk("Canon_SELPHY_CP1500", "  ", "Canon SELPHY CP1500 model").label(), "Canon SELPHY CP1500 model");
         assert_eq!(mk("Canon_SELPHY_CP1500", "", "").label(), "Canon SELPHY CP1500");
+    }
+
+    /// The real SELPHY CP1500 queue: a Gutenprint PPD whose papers are canvases larger than the card.
+    fn selphy_caps() -> Caps {
+        canvas::caps_from_ppd(&String::from_utf8_lossy(include_bytes!("../tests/fixtures/canon_selphy_cp1500_gutenprint.ppd"))).unwrap()
+    }
+
+    /// Runs the real UI for a few frames in a window of `win` points. Returns where the paper was drawn and the
+    /// rightmost edge of any text drawn in the sidebar.
+    fn frame_in_window(per_sheet: Option<usize>, size: &str, img: (usize, usize), win: (f32, f32)) -> (egui::Rect, f32) {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, None);
+        app.headless();
+        (app.tx, app.rx) = channel(); // drop what the real CUPS lookup started in `new` may send
+        let caps = selphy_caps();
+        app.media_idx = caps.media.iter().position(|m| m.label == "4 × 6 in").unwrap();
+        app.caps = Some(Ok(caps));
+        app.img = Some(Arc::new(Image { w: img.0, h: img.1, rgb: vec![], icc: None, note: None }));
+        app.size = Size::from_key(size).unwrap();
+        app.per_sheet = per_sheet;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut text_right = 0.0f32;
+        for i in 0..4 {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(win.0, win.1))), time: Some(i as f64 * 0.1), focused: true, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(&mut app, ui, &mut frame));
+            out.textures_delta.clear();
+            text_right = out.shapes.iter().filter_map(|c| if let egui::epaint::Shape::Text(t) = &c.shape { Some(t.galley.rect.translate(t.pos.to_vec2())) } else { None }).filter(|r| r.min.x >= win.0 - style::SIDEBAR).map(|r| r.max.x).fold(0.0, f32::max);
+        }
+        (app.page_rect, text_right)
+    }
+
+    /// The owner's report: 7036 x 4690 photo, SELPHY 4 x 6, "3.5 x 2.5 in (wallet) . 2 per sheet". The long size name
+    /// used to widen its drop-down, which pushed every row of the sidebar off the window's right edge.
+    #[test]
+    fn wallet_two_per_sheet_keeps_the_sidebar_and_the_page_inside_their_panes() {
+        let photo = (7036, 4690);
+        for win in [(1280.0, 860.0), (1000.0, 640.0), (760.0, 560.0)] {
+            let pane_right = win.0 - style::SIDEBAR;
+            for (n, size) in [(None, "full"), (Some(2), "2.5x3.5"), (None, "4x6"), (None, "3.5x5")] {
+                let (page, text_right) = frame_in_window(n, size, photo, win);
+                assert!(page.max.x <= pane_right && page.min.x >= 0.0 && page.min.y >= 0.0 && page.max.y <= win.1, "{size} at {win:?}: page {page:?} leaves the preview pane");
+                assert!(text_right <= win.0 - style::PAD, "{size} at {win:?}: sidebar text reaches x={text_right}, past the window edge {}", win.0 - style::PAD);
+            }
+        }
     }
 }
