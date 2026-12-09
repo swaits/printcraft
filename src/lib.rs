@@ -22,6 +22,7 @@ pub mod sheet;
 pub mod raster;
 pub mod offscreen;
 pub mod style;
+pub mod wayland_dnd;
 #[cfg(test)]
 mod tests;
 
