@@ -737,7 +737,7 @@ fn job_state_x_printer_state_x_ahead_job_matrix() {
                                 } else if let Some(a) = ahead {
                                     assert!(msg.contains("ahead") && msg.contains(&a.id.to_string()), "expected ahead job {} in {msg}", a.id);
                                 }
-                                if !matches!(js, 7 | 8 | 9) && !silent && has_blocker && !pmsg.is_empty() {
+                                if !matches!(js, 7..=9) && !silent && has_blocker && !pmsg.is_empty() {
                                     assert!(msg.contains(pmsg), "expected printer_message '{pmsg}' in '{msg}' for {info:?}");
                                 }
                             }

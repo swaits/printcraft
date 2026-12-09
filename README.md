@@ -44,6 +44,7 @@ Download from the [releases page](https://github.com/swaits/printcraft/releases)
 - Driverless IPP printers need no driver; on USB they need `ipp-usb` (see [the printing guide](docs/printing.md#finding-printers)).
 - A Canon SELPHY dye-sub works through a Gutenprint CUPS queue, with paper sizes read from the queue and one-time calibration: [Canon SELPHY](docs/printing.md#canon-selphy-gutenprint).
 - Well-tested with a Canon SELPHY CP1500; driverless queues are tested against CUPS's `ippeveprinter`.
+- If CUPS pauses a queue after a paper or ink fault (default `ErrorPolicy stop-printer`), clear any stuck job with `cancel <queue>-<id>` and resume it with `sudo cupsenable <queue> && sudo cupsaccept <queue>`.
 
 ## Build from source
 

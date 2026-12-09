@@ -562,8 +562,8 @@ pub fn job_message(i: &JobInfo) -> (String, bool) {
     }
 
     let has_job_stopped = i.state == 6 || i.reasons.iter().any(|r| r.starts_with("printer-stopped"));
-    let has_paused = i.printer_reasons.iter().any(|r| is_paused_reason(r));
-    let has_non_pause_blocker = i.printer_reasons.iter().any(|r| is_printer_blocker_reason(r) && !is_paused_reason(r));
+    let has_paused = i.printer_reasons.iter().chain(&i.reasons).any(|r| is_paused_reason(r));
+    let has_non_pause_blocker = i.printer_reasons.iter().chain(&i.reasons).any(|r| is_printer_blocker_reason(r) && !is_paused_reason(r));
     let has_conn_reason = i.reasons.iter().any(|r| is_conn_reason(r)) || i.printer_reasons.iter().any(|r| is_conn_reason(r));
     let printer_blocked = i.printer_state == 5 || has_paused || has_non_pause_blocker || has_job_stopped;
     let pmsg = i.printer_message.trim();
@@ -655,12 +655,12 @@ pub fn job_info(printer_uri: &str, id: i32) -> Result<JobInfo, String> {
     let message = s("job-printer-state-message").into_iter().chain(s("job-state-message")).find(|m| !m.trim().is_empty()).unwrap_or_default();
     let user = s("job-originating-user-name").into_iter().next().unwrap_or_default();
     let mut info = JobInfo { state, reasons, message, ahead: None, silent: false, user, printer_state: 0, printer_reasons: Vec::new(), printer_message: String::new() };
-    if state == 3 || is_job_stuck(state, &info.reasons) {
-        if let Some((ps, pr, pm)) = printer_status(printer_uri, t) {
-            info.printer_state = ps;
-            info.printer_reasons = pr;
-            info.printer_message = pm;
-        }
+    if (state == 3 || is_job_stuck(state, &info.reasons))
+        && let Some((ps, pr, pm)) = printer_status(printer_uri, t)
+    {
+        info.printer_state = ps;
+        info.printer_reasons = pr;
+        info.printer_message = pm;
     }
     if state == 3 {
         info.ahead = jobs_ahead(printer_uri, id, t).ok().flatten();
