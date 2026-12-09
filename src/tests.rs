@@ -1593,3 +1593,629 @@ fn heic_and_avif_transparency_is_composited_on_white() {
         assert!(clear.iter().all(|&v| v > 64000), "{name} transparent area is white, got {clear:?}");
     }
 }
+
+// ---------------------------------------------------------------- Wayland DnD & file pickers
+
+#[test]
+fn uri_list_parses_real_drop_path_comments_localhost_and_rejects_bad_uris() {
+    use crate::wayland_dnd::parse_uri_list;
+    use std::path::PathBuf;
+
+    let payload = concat!(
+        "# comment line should be ignored\r\n",
+        "\r\n",
+        "file:///home/swaits/Pictures/River%27s%20Traditions%20Presentation/ACBF144E-BBEF-439F-9970-9F527CE4C5D9.JPG\r\n",
+        "file://localhost/tmp/photo+1%20%2525%231.JPEG\n",
+        "FILE://LOCALHOST/tmp/UPPER%20SCHEME.PNG\r\n",
+        "file://otherhost/share/remote.jpg\r\n",
+        "http://example.com/photo.jpg\r\n",
+        "https://example.com/photo.png\r\n",
+        "file:///tmp/bad%ZZescape.jpg\r\n",
+        "file:///tmp/truncated%2\r\n",
+        "file:///tmp/nul%00byte.jpg\r\n",
+        "file://no-slash-only-host\r\n",
+    );
+    let paths = parse_uri_list(payload.as_bytes());
+    assert_eq!(
+        paths,
+        vec![
+            PathBuf::from("/home/swaits/Pictures/River's Traditions Presentation/ACBF144E-BBEF-439F-9970-9F527CE4C5D9.JPG"),
+            PathBuf::from("/tmp/photo+1 %25#1.JPEG"),
+            PathBuf::from("/tmp/UPPER SCHEME.PNG"),
+        ]
+    );
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        // Non-UTF-8 raw byte %FF in path must decode losslessly on Unix without panicking.
+        let raw = parse_uri_list(b"file:///tmp/non_utf8_%FF_%FE.JPG\r\n");
+        assert_eq!(raw, vec![PathBuf::from(OsString::from_vec(b"/tmp/non_utf8_\xff_\xfe.JPG".to_vec()))]);
+    }
+}
+
+#[test]
+fn uri_list_property_test_special_chars_encodings_and_comments() {
+    use crate::wayland_dnd::parse_uri_list;
+    use std::path::PathBuf;
+
+    fn percent_encode_path(bytes: &[u8], lower_hex: bool) -> Vec<u8> {
+        let mut out = b"file://".to_vec();
+        for &b in bytes {
+            if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+                out.push(b);
+            } else if lower_hex {
+                out.extend_from_slice(format!("%{b:02x}").as_bytes());
+            } else {
+                out.extend_from_slice(format!("%{b:02X}").as_bytes());
+            }
+        }
+        out
+    }
+
+    // 1. Round-trip every valid non-NUL byte (1..=255) in a path (255 cases) + mixed-case hex digits.
+    let mut tested = 0usize;
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        for byte in 1u8..=255 {
+            let mut expected = b"/dir/sub_".to_vec();
+            expected.push(byte);
+            expected.extend_from_slice(b"_file.JPG");
+            let uri = percent_encode_path(&expected, byte.is_multiple_of(2));
+            let mut payload = b"# generated case\r\n".to_vec();
+            payload.extend_from_slice(&uri);
+            payload.extend_from_slice(b"\r\n");
+            let got = parse_uri_list(&payload);
+            assert_eq!(got, vec![PathBuf::from(OsString::from_vec(expected))], "byte 0x{byte:02x}");
+            tested += 1;
+        }
+    }
+
+    // 2. Deterministic pseudo-random fuzzing over 256 multi-segment special-char, Unicode, comment, and CRLF/LF combinations.
+    let specials = [
+        "River's Traditions Presentation",
+        "café & naïve (2026) [final]",
+        "100% + 50% = #1?yes",
+        "日本語の写真_🌸",
+        "trailing space ",
+        " leading space",
+        "semi;colon=val&k=v",
+        "a,b@c!d$e(f)g*h'i",
+    ];
+    let mut seed = 0x5EED_CAFE_1234_5678u64;
+    let mut next = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for case in 0..256 {
+        let mut payload = Vec::new();
+        let mut expected = Vec::new();
+        let n_lines = (next() % 5) + 1;
+        for _ in 0..n_lines {
+            match next() % 6 {
+                0 => payload.extend_from_slice(b"# comment with file:///ignored.jpg\r\n"),
+                1 => payload.extend_from_slice(b"\r\n"),
+                2 => payload.extend_from_slice(b"http://not-a-file/a.jpg\n"),
+                3 => payload.extend_from_slice(b"file://remotehost/a.jpg\r\n"),
+                _ => {
+                    let s1 = specials[(next() as usize) % specials.len()];
+                    let s2 = specials[(next() as usize) % specials.len()];
+                    let p = format!("/home/{s1}/{s2}/IMG_{case:04}.JPG");
+                    let use_localhost = next().is_multiple_of(2);
+                    let mut uri = percent_encode_path(p.as_bytes(), next().is_multiple_of(2));
+                    if use_localhost {
+                        uri.splice(7..7, b"localhost".iter().copied());
+                    }
+                    payload.extend_from_slice(&uri);
+                    payload.extend_from_slice(if next().is_multiple_of(2) { b"\r\n" } else { b"\n" });
+                    expected.push(PathBuf::from(p));
+                }
+            }
+        }
+        if case % 7 == 0 {
+            payload.push(0); // trailing NUL emitted by some legacy toolkits
+        }
+        assert_eq!(parse_uri_list(&payload), expected, "fuzz case {case}");
+        tested += 1;
+    }
+    assert!(tested >= 500, "expected 500+ property cases, ran {tested}");
+}
+
+#[cfg(unix)]
+#[test]
+fn pipe_read_handles_eof_timeout_and_size_cap() {
+    use crate::wayland_dnd::{read_uri_list_from_fd, ReadError};
+    use std::io::Write;
+    use std::os::unix::io::{AsFd, FromRawFd, OwnedFd};
+    use std::time::Duration;
+
+    fn mk_pipe() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(unsafe { libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) }, 0);
+        (r, w)
+    }
+
+    // 1. Normal write + immediate close (POLLIN | POLLHUP race case).
+    let (r, w) = mk_pipe();
+    let msg = b"file:///home/swaits/Pictures/River%27s%20Traditions%20Presentation/ACBF144E-BBEF-439F-9970-9F527CE4C5D9.JPG\r\n";
+    let mut wf = std::fs::File::from(w);
+    wf.write_all(msg).unwrap();
+    drop(wf);
+    let got = read_uri_list_from_fd(r.as_fd(), None, 4096, Duration::from_secs(1)).unwrap();
+    assert_eq!(got, msg);
+
+    // 2. Timeout when writer stalls and never closes.
+    let (r, _w_held) = mk_pipe();
+    let err = read_uri_list_from_fd(r.as_fd(), None, 4096, Duration::from_millis(40)).unwrap_err();
+    assert!(matches!(err, ReadError::Timeout), "expected Timeout, got {err:?}");
+
+    // 3. Size cap rejects oversized payload without OOM.
+    let (r, w) = mk_pipe();
+    let mut wf = std::fs::File::from(w);
+    wf.write_all(&vec![b'a'; 256]).unwrap();
+    drop(wf);
+    let err = read_uri_list_from_fd(r.as_fd(), None, 64, Duration::from_secs(1)).unwrap_err();
+    assert!(matches!(err, ReadError::TooLarge), "expected TooLarge, got {err:?}");
+
+    // 4. Wake pipe interrupts a stalled read immediately.
+    let (r, _w_held) = mk_pipe();
+    let (wake_r, wake_w) = mk_pipe();
+    let mut wf = std::fs::File::from(wake_w);
+    wf.write_all(&[1]).unwrap();
+    let err = read_uri_list_from_fd(r.as_fd(), Some(wake_r.as_fd()), 4096, Duration::from_secs(5)).unwrap_err();
+    assert!(matches!(err, ReadError::Interrupted), "expected Interrupted, got {err:?}");
+}
+
+#[test]
+fn file_picker_filters_include_uppercase_extensions() {
+    use crate::app::{PHOTO_EXTENSIONS, PROFILE_EXTENSIONS};
+
+    for ext in ["jpg", "JPG", "jpeg", "JPEG", "png", "PNG", "tif", "TIF", "tiff", "TIFF", "heic", "HEIC", "heif", "HEIF", "avif", "AVIF"] {
+        assert!(PHOTO_EXTENSIONS.contains(&ext), "PHOTO_EXTENSIONS missing {ext:?}: {PHOTO_EXTENSIONS:?}");
+    }
+    for ext in ["icc", "ICC", "icm", "ICM"] {
+        assert!(PROFILE_EXTENSIONS.contains(&ext), "PROFILE_EXTENSIONS missing {ext:?}: {PROFILE_EXTENSIONS:?}");
+    }
+}
+
+#[test]
+fn app_opens_photo_from_raw_dropped_files_and_wayland_dnd_channel() {
+    use crate::app::App;
+    use eframe::egui;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    // Write a real tiny JPEG under the exact reported directory/file naming pattern.
+    let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("pc-dnd-{}-{uniq}/River's Traditions Presentation", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let photo_path = dir.join("ACBF144E-BBEF-439F-9970-9F527CE4C5D9.JPG");
+    std::fs::write(&photo_path, flat_jpeg([120, 180, 90])).unwrap();
+
+    let run_until_loaded = |use_wayland_channel: bool| {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, None);
+        app.headless();
+        let (tx, rx) = channel();
+        app.set_dnd_receiver(rx);
+        let mut frame = eframe::Frame::_new_kittest();
+
+        if use_wayland_channel {
+            tx.send(photo_path.clone()).unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut i = 0usize;
+        let mut saw_busy = false;
+        while Instant::now() < deadline {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+                time: Some(i as f64 * 0.05),
+                focused: true,
+                ..Default::default()
+            };
+            if !use_wayland_channel && i == 0 {
+                #[derive(Debug)]
+                struct TestDrop(std::path::PathBuf);
+                impl egui::DroppedFile for TestDrop {
+                    fn path(&self) -> &std::path::Path {
+                        &self.0
+                    }
+                    fn bytes(&self) -> Result<Vec<u8>, String> {
+                        std::fs::read(&self.0).map_err(|e| e.to_string())
+                    }
+                }
+                raw.dropped_files.push(std::sync::Arc::new(TestDrop(photo_path.clone())));
+            }
+            let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(&mut app, ui, &mut frame));
+            out.textures_delta.clear();
+            if app.busy_text().is_some_and(|b| b.contains("ACBF144E-BBEF-439F-9970-9F527CE4C5D9.JPG")) {
+                saw_busy = true;
+            }
+            if app.loaded_path() == Some(photo_path.as_path()) {
+                break;
+            }
+            i += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_busy || app.loaded_path() == Some(photo_path.as_path()), "open() was not triggered (wayland_channel={use_wayland_channel})");
+        assert_eq!(app.loaded_path(), Some(photo_path.as_path()), "photo did not load (wayland_channel={use_wayland_channel})");
+    };
+
+    run_until_loaded(false);
+    run_until_loaded(true);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wayland_dnd_in_process_mock_server_delivers_drop_without_races_or_fd_leaks() {
+    use crate::wayland_dnd::WaylandDnd;
+    use std::collections::VecDeque;
+    use std::io::Write;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use wayland_client::protocol::{wl_compositor, wl_registry, wl_surface};
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+
+    fn open_pipe_fd_count() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| std::fs::read_link(e.path()).ok().and_then(|p| p.to_str().map(|s| s.starts_with("pipe:["))).unwrap_or(false))
+            .count()
+    }
+
+    // Minimal Wayland wire-protocol helpers for the mock server thread.
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        let len = (s.len() + 1) as u32;
+        buf.extend_from_slice(&len.to_ne_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    }
+    fn build_msg(obj: u32, opcode: u16, body: &[u8]) -> Vec<u8> {
+        let size = (8 + body.len()) as u32;
+        let mut msg = Vec::with_capacity(size as usize);
+        msg.extend_from_slice(&obj.to_ne_bytes());
+        msg.extend_from_slice(&((size << 16) | opcode as u32).to_ne_bytes());
+        msg.extend_from_slice(body);
+        msg
+    }
+    fn send_msg(sock: &UnixStream, msg: &[u8]) {
+        let mut sent = 0;
+        while sent < msg.len() {
+            let n = unsafe { libc::send(sock.as_raw_fd(), msg[sent..].as_ptr().cast(), msg.len() - sent, libc::MSG_NOSIGNAL) };
+            assert!(n > 0, "mock server send failed: {}", std::io::Error::last_os_error());
+            sent += n as usize;
+        }
+    }
+    fn recv_chunk(sock: &UnixStream, out: &mut Vec<u8>, fds: &mut VecDeque<OwnedFd>) -> bool {
+        let mut pfd = libc::pollfd { fd: sock.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let pr = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if pr <= 0 {
+            return false;
+        }
+        let mut data = [0u8; 4096];
+        let mut iov = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+        let mut cbuf = [0u8; 256];
+        let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        hdr.msg_iov = &mut iov;
+        hdr.msg_iovlen = 1;
+        hdr.msg_control = cbuf.as_mut_ptr().cast();
+        hdr.msg_controllen = cbuf.len();
+        let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut hdr, libc::MSG_CMSG_CLOEXEC) };
+        if n <= 0 {
+            return false;
+        }
+        out.extend_from_slice(&data[..n as usize]);
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let count = ((*cmsg).cmsg_len - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
+                    let ptr = libc::CMSG_DATA(cmsg) as *const RawFd;
+                    for i in 0..count {
+                        let fd = std::ptr::read_unaligned(ptr.add(i));
+                        fds.push_back(OwnedFd::from_raw_fd(fd));
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
+            }
+        }
+        true
+    }
+    fn read_u32(b: &[u8], off: usize) -> u32 {
+        u32::from_ne_bytes(b[off..off + 4].try_into().unwrap())
+    }
+    fn read_str(b: &[u8], off: usize) -> (String, usize) {
+        let len = read_u32(b, off) as usize;
+        if len == 0 {
+            return (String::new(), off + 4);
+        }
+        let s = String::from_utf8_lossy(&b[off + 4..off + 4 + len - 1]).into_owned();
+        let padded = (len + 3) & !3;
+        (s, off + 4 + padded)
+    }
+
+    let (client_sock, server_sock) = UnixStream::pair().unwrap();
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop_server.clone();
+    let finishes = Arc::new(AtomicUsize::new(0));
+    let finishes_srv = finishes.clone();
+    let destroys = Arc::new(AtomicUsize::new(0));
+    let destroys_srv = destroys.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut fds = VecDeque::new();
+        let mut compositor_id = 0u32;
+        let mut target_surface_id = 0u32;
+        let mut other_surface_id = 0u32;
+        let mut ddm_id = 0u32;
+        let mut data_device_id = 0u32;
+        let mut next_server_id = 0xFF00_0000u32;
+        let mut sent_scenario = false;
+        let mut stage = 0usize; // 0..50 drop cycles
+        let mut active_offer_id = 0u32;
+        let mut pending_payload = String::new();
+
+        let send_offer_enter = |sock: &UnixStream, dd: u32, oid: u32, surface: u32, serial: u32, include_uri: bool| {
+            // wl_data_device.data_offer(oid)
+            send_msg(sock, &build_msg(dd, 0, &oid.to_ne_bytes()));
+            // wl_data_offer.offer(...)
+            if include_uri {
+                let mut b = Vec::new();
+                push_str(&mut b, "text/plain");
+                send_msg(sock, &build_msg(oid, 0, &b));
+                b.clear();
+                push_str(&mut b, "text/uri-list");
+                send_msg(sock, &build_msg(oid, 0, &b));
+            } else {
+                let mut b = Vec::new();
+                push_str(&mut b, "text/plain");
+                send_msg(sock, &build_msg(oid, 0, &b));
+            }
+            // wl_data_offer.source_actions(Copy | Move = 3)
+            send_msg(sock, &build_msg(oid, 1, &3u32.to_ne_bytes()));
+            // wl_data_device.enter(serial, surface, x, y, offer)
+            let mut b = Vec::new();
+            b.extend_from_slice(&serial.to_ne_bytes());
+            b.extend_from_slice(&surface.to_ne_bytes());
+            b.extend_from_slice(&0i32.to_ne_bytes());
+            b.extend_from_slice(&0i32.to_ne_bytes());
+            b.extend_from_slice(&oid.to_ne_bytes());
+            send_msg(sock, &build_msg(dd, 1, &b));
+        };
+
+        while !stop_srv.load(Ordering::Relaxed) {
+            if data_device_id != 0 && target_surface_id != 0 && other_surface_id != 0 && !sent_scenario {
+                sent_scenario = true;
+                // 1. Send 25 clipboard Selection offers (must be destroyed immediately, zero leak).
+                for _ in 0..25 {
+                    let oid = next_server_id;
+                    next_server_id += 1;
+                    send_msg(&server_sock, &build_msg(data_device_id, 0, &oid.to_ne_bytes()));
+                    send_msg(&server_sock, &build_msg(data_device_id, 5, &oid.to_ne_bytes()));
+                }
+                // 2. Enter + Leave on the OTHER surface 10 times (must be ignored & destroyed on leave).
+                for k in 0..10u32 {
+                    let other_oid = next_server_id;
+                    next_server_id += 1;
+                    send_offer_enter(&server_sock, data_device_id, other_oid, other_surface_id, 10 + k, true);
+                    send_msg(&server_sock, &build_msg(data_device_id, 2, &[])); // leave
+                }
+
+                // 3. Kick off first real drop on target_surface.
+                active_offer_id = next_server_id;
+                next_server_id += 1;
+                pending_payload = "file:///home/swaits/Pictures/River%27s%20Traditions%20Presentation/ACBF144E-BBEF-439F-9970-9F527CE4C5D9.JPG\r\n".into();
+                send_offer_enter(&server_sock, data_device_id, active_offer_id, target_surface_id, 100, true);
+            }
+
+            if !recv_chunk(&server_sock, &mut buf, &mut fds) {
+                continue;
+            }
+            while buf.len() >= 8 {
+                let obj = read_u32(&buf, 0);
+                let word1 = read_u32(&buf, 4);
+                let size = (word1 >> 16) as usize;
+                let opcode = (word1 & 0xFFFF) as u16;
+                if size < 8 || buf.len() < size {
+                    break;
+                }
+                let body = buf[8..size].to_vec();
+                buf.drain(..size);
+
+                if obj == 1 && opcode == 0 {
+                    // wl_display.sync(cb) -> wl_callback.done(0) + wl_display.delete_id(cb)
+                    let cb = read_u32(&body, 0);
+                    send_msg(&server_sock, &build_msg(cb, 0, &0u32.to_ne_bytes()));
+                    send_msg(&server_sock, &build_msg(1, 1, &cb.to_ne_bytes()));
+                } else if obj == 1 && opcode == 1 {
+                    // wl_display.get_registry(reg_id) -> advertise compositor, ddm v3, seat v5
+                    let reg = read_u32(&body, 0);
+                    for (name, iface, ver) in [(1u32, "wl_compositor", 4u32), (2, "wl_data_device_manager", 3), (3, "wl_seat", 5)] {
+                        let mut b = Vec::new();
+                        b.extend_from_slice(&name.to_ne_bytes());
+                        push_str(&mut b, iface);
+                        b.extend_from_slice(&ver.to_ne_bytes());
+                        send_msg(&server_sock, &build_msg(reg, 0, &b));
+                    }
+                } else if opcode == 0 && body.len() >= 16 && obj != active_offer_id && obj != compositor_id {
+                    // wl_registry.bind(name, iface, ver, new_id)
+                    let (iface, next_off) = read_str(&body, 4);
+                    if next_off + 8 <= body.len() {
+                        let new_id = read_u32(&body, next_off + 4);
+                        match iface.as_str() {
+                            "wl_compositor" => compositor_id = new_id,
+                            "wl_data_device_manager" => ddm_id = new_id,
+                            _ => {}
+                        }
+                    }
+                } else if obj == compositor_id && opcode == 0 {
+                    // wl_compositor.create_surface(id)
+                    let sid = read_u32(&body, 0);
+                    if target_surface_id == 0 {
+                        target_surface_id = sid;
+                    } else {
+                        other_surface_id = sid;
+                    }
+                } else if obj == ddm_id && opcode == 1 {
+                    // wl_data_device_manager.get_data_device(id, seat)
+                    data_device_id = read_u32(&body, 0);
+                } else if obj == active_offer_id && opcode == 4 {
+                    // wl_data_offer.set_actions(dnd_actions, preferred) -> send action(Copy) then drop!
+                    let dnd_actions = read_u32(&body, 0);
+                    let preferred = read_u32(&body, 4);
+                    assert_eq!(dnd_actions, 1, "must only accept Copy (never Move!)");
+                    assert_eq!(preferred, 1, "preferred action must be Copy");
+                    send_msg(&server_sock, &build_msg(active_offer_id, 2, &1u32.to_ne_bytes())); // action(Copy)
+                    send_msg(&server_sock, &build_msg(data_device_id, 4, &[])); // wl_data_device.drop
+                } else if obj == active_offer_id && opcode == 1 {
+                    // wl_data_offer.receive(mime, fd)
+                    let (mime, _) = read_str(&body, 0);
+                    assert_eq!(mime, "text/uri-list");
+                    let write_fd = fds.pop_front().expect("receive must pass pipe fd");
+                    let mut wf = std::fs::File::from(write_fd);
+                    wf.write_all(pending_payload.as_bytes()).unwrap();
+                    drop(wf);
+                } else if obj >= 0xFF00_0000 && opcode == 3 {
+                    // wl_data_offer.finish
+                    finishes_srv.fetch_add(1, Ordering::Relaxed);
+                } else if obj >= 0xFF00_0000 && opcode == 2 {
+                    // wl_data_offer.destroy
+                    destroys_srv.fetch_add(1, Ordering::Relaxed);
+                    if obj == active_offer_id {
+                        stage += 1;
+                        if stage < 50 {
+                            active_offer_id = next_server_id;
+                            next_server_id += 1;
+                            pending_payload = format!("file:///tmp/batch_{stage:02}%20photo.JPG\r\n");
+                            send_offer_enter(&server_sock, data_device_id, active_offer_id, target_surface_id, 100 + stage as u32, true);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Host ("winit") side on the same wl_display: binds wl_compositor and creates two wl_surfaces.
+    struct HostState {
+        compositor: Option<wl_compositor::WlCompositor>,
+    }
+    impl Dispatch<wl_registry::WlRegistry, ()> for HostState {
+        fn event(state: &mut Self, reg: &wl_registry::WlRegistry, ev: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+            if let wl_registry::Event::Global { name, interface, version } = ev
+                && interface == "wl_compositor"
+            {
+                state.compositor = Some(reg.bind::<wl_compositor::WlCompositor, _, _>(name, version.min(4), qh, ()));
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for HostState {
+        fn event(_: &mut Self, _: &wl_compositor::WlCompositor, _: wl_compositor::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for HostState {
+        fn event(_: &mut Self, _: &wl_surface::WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    let main_conn = Connection::from_socket(client_sock).unwrap();
+    let mut main_eq = main_conn.new_event_queue::<HostState>();
+    let main_qh = main_eq.handle();
+    let _reg = main_conn.display().get_registry(&main_qh, ());
+    let mut host_state = HostState { compositor: None };
+    main_eq.roundtrip(&mut host_state).unwrap();
+    let comp = host_state.compositor.as_ref().expect("mock compositor bound");
+    let target_surface = comp.create_surface(&main_qh, ());
+    let other_surface = comp.create_surface(&main_qh, ());
+    main_conn.flush().unwrap();
+
+    // Baseline pipe FD count before launching WaylandDnd + 50 drops (150 pipe fds total).
+    let pipes_before = open_pipe_fd_count();
+
+    // Simulate winit's concurrent main-thread prepare_read + poll + read loop on the SAME wl_display!
+    let stop_host = Arc::new(AtomicBool::new(false));
+    let stop_h = stop_host.clone();
+    let host_thread = std::thread::spawn(move || {
+        while !stop_h.load(Ordering::Relaxed) {
+            let _ = main_eq.flush();
+            let _ = main_eq.dispatch_pending(&mut host_state);
+            if let Some(guard) = main_eq.prepare_read() {
+                let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                let r = unsafe { libc::poll(&mut pfd, 1, 20) };
+                if r > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                    let _ = guard.read();
+                    let _ = main_eq.dispatch_pending(&mut host_state);
+                } else {
+                    drop(guard);
+                }
+            }
+        }
+    });
+
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let repaints_cb = repaints.clone();
+    let mut dnd = unsafe {
+        WaylandDnd::start_raw(
+            main_conn.backend().display_ptr().cast(),
+            target_surface.id().as_ptr().cast(),
+            Box::new(move || {
+                repaints_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+    };
+
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while received.len() < 50 && Instant::now() < deadline {
+        if let Some(p) = dnd.try_recv() {
+            received.push(p);
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // Stop DnD BEFORE stopping host/display (same lifecycle order as App::on_exit).
+    dnd.stop();
+    drop(dnd);
+    stop_host.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+    stop_server.store(true, Ordering::Relaxed);
+    server_thread.join().unwrap();
+
+    // Keep surfaces & main_conn alive until after dnd + host_thread joined!
+    drop(other_surface);
+    drop(target_surface);
+    drop(main_conn);
+
+    assert_eq!(received.len(), 50, "expected 50 drops delivered via mock Wayland server, got {}", received.len());
+    assert_eq!(received[0], PathBuf::from("/home/swaits/Pictures/River's Traditions Presentation/ACBF144E-BBEF-439F-9970-9F527CE4C5D9.JPG"));
+    assert_eq!(received[49], PathBuf::from("/tmp/batch_49 photo.JPG"));
+    assert!(repaints.load(Ordering::Relaxed) >= 50, "expected repaint callback on every drop");
+    assert_eq!(finishes.load(Ordering::Relaxed), 50, "every accepted v3 drop must call wl_data_offer.finish");
+    assert!(destroys.load(Ordering::Relaxed) >= 85, "all 25 selection + 10 other-surface + 50 drop offers must be destroyed");
+
+    // 50 drops allocate 150 pipe FDs (+2 wake pipe FDs); even a 1-FD/drop leak adds >=50 FDs.
+    let pipes_after = open_pipe_fd_count();
+    assert!(pipes_after <= pipes_before + 6, "pipe FD leak detected across 50 drops: before={pipes_before}, after={pipes_after}");
+}

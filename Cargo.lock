@@ -2129,14 +2129,18 @@ dependencies = [
  "jpeg-encoder",
  "lcms2",
  "lcms2-sys",
+ "libc",
  "libheif-rs",
  "mdns-sd",
  "png",
+ "raw-window-handle",
  "rayon",
  "rfd",
  "serde",
  "tiff",
  "toml",
+ "wayland-backend",
+ "wayland-client",
 ]
 
 [[package]]

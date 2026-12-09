@@ -17,6 +17,11 @@ use std::sync::Arc;
 const PREVIEW_EDGE: f64 = 1100.0; // page layout resolution only; the picture itself is the display proxy
 const LOW_PPI: f64 = 200.0;
 
+pub const PHOTO_EXTENSIONS: &[&str] = &[
+    "png", "PNG", "tif", "TIF", "tiff", "TIFF", "jpg", "JPG", "jpeg", "JPEG", "heic", "HEIC", "heif", "HEIF", "avif", "AVIF",
+];
+pub const PROFILE_EXTENSIONS: &[&str] = &["icc", "ICC", "icm", "ICM"];
+
 type Loaded = (Arc<Image>, Arc<Proxy>, Arc<Display>, PathBuf);
 
 enum Msg {
@@ -88,6 +93,7 @@ pub struct App {
     shot: Option<(String, u32)>,
     usb_seen: usize,
     usb_poll: std::time::Instant,
+    dnd: crate::wayland_dnd::WaylandDnd,
 }
 
 pub fn profile_dir() -> PathBuf {
@@ -158,6 +164,7 @@ impl App {
             usb_seen: 0,
             usb_poll: std::time::Instant::now(),
             shot: std::env::var("PRINTCRAFT_SCREENSHOT").ok().map(|p| (p, 0)),
+            dnd: crate::wayland_dnd::WaylandDnd::try_start(cc),
         };
         app.rescan_profiles();
         app.refresh_printers(&cc.egui_ctx);
@@ -175,6 +182,22 @@ impl App {
     /// True once the photo (or, in the empty state, the printer) is loaded.
     pub fn shot_ready(&self) -> bool {
         (self.tex.is_some() || std::env::var_os("PRINTCRAFT_SHOT_EMPTY").is_some()) && self.caps_ref().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn set_dnd_receiver(&mut self, rx: Receiver<PathBuf>) {
+        self.dnd.stop();
+        self.dnd = crate::wayland_dnd::WaylandDnd::from_receiver(rx);
+    }
+
+    #[cfg(test)]
+    pub fn loaded_path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn busy_text(&self) -> Option<&str> {
+        self.busy.as_deref()
     }
 
     fn refresh_printers(&mut self, ctx: &egui::Context) {
@@ -215,7 +238,7 @@ impl App {
         let folder = self.store.last_folder.clone().map(PathBuf::from).filter(|d| d.is_dir());
         std::thread::spawn(move || {
             let dialog = || {
-                let d = rfd::FileDialog::new().add_filter("Images", &["png", "tif", "tiff", "jpg", "jpeg", "heic", "heif", "avif"]);
+                let d = rfd::FileDialog::new().add_filter("Images", PHOTO_EXTENSIONS);
                 folder.clone().map_or(d.clone(), |f| d.set_directory(f)).pick_file()
             };
             let path = match path.or_else(dialog) {
@@ -1082,7 +1105,7 @@ impl App {
         if add {
             let (tx, c2) = (self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let r = match rfd::FileDialog::new().add_filter("Color profiles", &["icc", "icm"]).pick_file() {
+                let r = match rfd::FileDialog::new().add_filter("Color profiles", PROFILE_EXTENSIONS).pick_file() {
                     Some(f) => profiles::add(&f, &profile_dir()),
                     None => Err(String::new()),
                 };
@@ -1285,7 +1308,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
-        if let Some(f) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
+        if let Some(f) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())).or_else(|| self.dnd.drain_latest()) {
             self.open(&ctx, Some(f));
         }
         self.screenshot_if_asked(&ctx);
@@ -1304,6 +1327,10 @@ impl eframe::App for App {
         let side = egui::Frame::new().fill(style::SIDE).inner_margin(egui::Margin::symmetric(style::PAD as i8, 0)).stroke(Stroke::new(1.0, style::EDGE));
         egui::Panel::right("sidebar").exact_size(style::SIDEBAR).resizable(false).show_separator_line(false).frame(side).show(ui, |ui| self.sidebar(ui));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(style::PREVIEW)).show(ui, |ui| self.canvas(ui));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.dnd.stop();
     }
 }
 
