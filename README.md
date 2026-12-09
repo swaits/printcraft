@@ -28,10 +28,10 @@ Download from the [releases page](https://github.com/swaits/printcraft/releases)
 
 | Format | Command |
 | --- | --- |
-| AppImage | `chmod +x PrintCraft-0.1.0-x86_64.AppImage && ./PrintCraft-0.1.0-x86_64.AppImage` |
-| Debian / Ubuntu | `sudo apt install ./printcraft_0.1.0_amd64.deb` |
-| Fedora | `sudo dnf install ./printcraft-0.1.0-1.x86_64.rpm` |
-| Arch | `sudo pacman -U printcraft-0.1.0-1-x86_64.pkg.tar.zst` |
+| AppImage | `chmod +x PrintCraft-0.1.1-x86_64.AppImage && ./PrintCraft-0.1.1-x86_64.AppImage` |
+| Debian / Ubuntu | `sudo apt install ./printcraft_0.1.1_amd64.deb` |
+| Fedora | `sudo dnf install ./printcraft-0.1.1-1.x86_64.rpm` |
+| Arch | `sudo pacman -U printcraft-0.1.1-1-x86_64.pkg.tar.zst` |
 
 ## Quick start
 
