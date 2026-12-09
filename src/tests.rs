@@ -628,16 +628,126 @@ fn job_states_map_to_plain_words() {
     assert_eq!(m(&ji(5)), ("Printing…".into(), false));
     assert_eq!(m(&cups::JobInfo { state: 8, message: "Out of ink".into(), ..Default::default() }), ("Failed: Out of ink".into(), true));
     assert_eq!(m(&ji(8)), ("Failed".into(), true));
-    assert_eq!(m(&cups::JobInfo { state: 3, ahead: true, ..Default::default() }), ("Waiting: another job is ahead of this one".into(), false));
-    assert!(!m(&ji(3)).1);
-    let stuck = "The printer isn't responding. Check its screen, or turn it off and on.";
-    assert_eq!(m(&ji(6)), (stuck.into(), false));
-    assert_eq!(m(&cups::JobInfo { state: 5, reasons: vec!["printer-stopped".into()], ..Default::default() }), (stuck.into(), false));
-    assert_eq!(m(&cups::JobInfo { state: 3, silent: true, ahead: true, ..Default::default() }), (stuck.into(), false));
+    assert_eq!(m(&ji(4)), ("Waiting: this job is on hold".into(), false));
+    assert_eq!(m(&ji(3)), ("Waiting for the printer…".into(), false));
+    assert_eq!(
+        m(&cups::JobInfo { state: 3, ahead: Some(cups::AheadJob { id: 12, state: 3, reasons: vec![] }), ..Default::default() }),
+        ("Waiting: job 12 is ahead of this one".into(), false)
+    );
+    assert_eq!(
+        m(&cups::JobInfo { state: 3, ahead: Some(cups::AheadJob { id: 12, state: 4, reasons: vec![] }), ..Default::default() }),
+        ("Waiting: job 12 is paused/stuck ahead of this one".into(), false)
+    );
+    let stopped = "The printer stopped — check its screen (paper, ink, or a jam)";
+    assert_eq!(m(&ji(6)), (stopped.into(), false));
+    assert_eq!(m(&cups::JobInfo { state: 5, reasons: vec!["printer-stopped".into()], ..Default::default() }), (stopped.into(), false));
+    assert_eq!(
+        m(&cups::JobInfo { state: 3, printer_state: 5, printer_reasons: vec!["paused".into()], ..Default::default() }),
+        ("Printer queue is paused".into(), false)
+    );
+    assert_eq!(
+        m(&cups::JobInfo { state: 3, printer_state: 5, printer_reasons: vec!["paused".into(), "media-empty".into()], printer_message: "No paper".into(), ..Default::default() }),
+        ("Printer stopped: No paper".into(), false)
+    );
+    let conn = "The printer isn't responding. Check its screen, or turn it off and on.";
+    assert_eq!(m(&cups::JobInfo { state: 3, silent: true, ahead: Some(cups::AheadJob { id: 12, state: 3, reasons: vec![] }), ..Default::default() }), (conn.into(), false));
+    for r in ["connecting-to-device", "connecting-to-printer", "timed-out", "unreachable", "offline-report"] {
+        assert_eq!(m(&cups::JobInfo { state: 3, reasons: vec![r.into()], ..Default::default() }), (conn.into(), false), "{r}");
+        assert_eq!(m(&cups::JobInfo { state: 3, printer_reasons: vec![r.into()], ..Default::default() }), (conn.into(), false), "printer {r}");
+    }
     // nothing here ever claims "Sent"
     for s in 0..12 {
         assert!(!cups::job_message(&ji(s)).0.contains("Sent"));
     }
+}
+
+#[test]
+fn job_state_x_printer_state_x_ahead_job_matrix() {
+    let job_states = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let job_reason_sets: [&[&str]; 3] = [&["none"], &["printer-stopped"], &["connecting-to-device"]];
+    let printer_states = [0u32, 3, 4, 5, 6, 99];
+    let printer_reason_sets: [&[&str]; 14] = [
+        &[],
+        &["none"],
+        &["paused"],
+        &["media-empty"],
+        &["marker-supply-empty"],
+        &["media-jam"],
+        &["door-open"],
+        &["cover-open"],
+        &["offline"],
+        &["error"],
+        &["connecting-to-device"],
+        &["timed-out"],
+        &["unreachable"],
+        &["media-low-warning"],
+    ];
+    let printer_messages = ["", "Paper Feed (No Paper?) (02)"];
+    let ahead_options: [Option<cups::AheadJob>; 5] = [
+        None,
+        Some(cups::AheadJob { id: 43, state: 3, reasons: vec![] }),
+        Some(cups::AheadJob { id: 43, state: 4, reasons: vec![] }),
+        Some(cups::AheadJob { id: 43, state: 5, reasons: vec![] }),
+        Some(cups::AheadJob { id: 43, state: 6, reasons: vec!["printer-stopped".into()] }),
+    ];
+    let silents = [false, true];
+    let mut combos = 0usize;
+
+    for &js in &job_states {
+        for &jrs in &job_reason_sets {
+            for &ps in &printer_states {
+                for &prs in &printer_reason_sets {
+                    for &pmsg in &printer_messages {
+                        for ahead in &ahead_options {
+                            for &silent in &silents {
+                                combos += 1;
+                                let info = cups::JobInfo {
+                                    state: js,
+                                    reasons: jrs.iter().map(|s| (*s).into()).collect(),
+                                    message: if js == 8 { "aborted".into() } else { String::new() },
+                                    ahead: ahead.clone(),
+                                    silent,
+                                    user: "alice".into(),
+                                    printer_state: ps,
+                                    printer_reasons: prs.iter().map(|s| (*s).into()).collect(),
+                                    printer_message: pmsg.into(),
+                                };
+                                let (msg, done) = cups::job_message(&info);
+                                assert!(!msg.is_empty(), "empty message for {info:?}");
+                                assert!(!msg.contains("Sent"), "must never say Sent: {msg}");
+                                if js == 9 {
+                                    assert_eq!((msg.as_str(), done), ("Printed", true));
+                                } else {
+                                    assert!(!msg.contains("Printed"), "false-positive Printed for {info:?}: {msg}");
+                                    assert_eq!(done, js == 7 || js == 8, "done mismatch for {info:?}: {msg}");
+                                }
+                                let is_conn = jrs.contains(&"connecting-to-device")
+                                    || prs.iter().any(|r| matches!(*r, "connecting-to-device" | "timed-out" | "unreachable"));
+                                let has_blocker = js == 6
+                                    || jrs.contains(&"printer-stopped")
+                                    || ps == 5
+                                    || prs.iter().any(|r| {
+                                        matches!(
+                                            *r,
+                                            "paused" | "media-empty" | "marker-supply-empty" | "media-jam" | "door-open" | "cover-open" | "offline" | "error"
+                                        )
+                                    });
+                                if silent || js != 3 || has_blocker || is_conn {
+                                    assert!(!msg.contains("ahead"), "false-positive ahead for {info:?}: {msg}");
+                                } else if let Some(a) = ahead {
+                                    assert!(msg.contains("ahead") && msg.contains(&a.id.to_string()), "expected ahead job {} in {msg}", a.id);
+                                }
+                                if !matches!(js, 7 | 8 | 9) && !silent && has_blocker && !pmsg.is_empty() {
+                                    assert!(msg.contains(pmsg), "expected printer_message '{pmsg}' in '{msg}' for {info:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(combos, 12 * 3 * 6 * 14 * 2 * 5 * 2);
 }
 
 #[test]
@@ -669,29 +779,139 @@ fn watching_reports_a_silent_printer_and_gives_up() {
 
 // ------------------------------------------------------------ quiet printing, job audit, JPEG
 
-fn ipp_reply(op: u16, reqid: [u8; 4]) -> Vec<u8> {
-    let mut r = vec![1, 1, 0, 0];
-    r.extend_from_slice(&reqid);
-    r.extend_from_slice(&[1, 0x47, 0, 18]);
-    r.extend_from_slice(b"attributes-charset");
-    r.extend_from_slice(&[0, 5]);
-    r.extend_from_slice(b"utf-8");
-    r.extend_from_slice(&[0x48, 0, 27]);
-    r.extend_from_slice(b"attributes-natural-language");
-    r.extend_from_slice(&[0, 2]);
-    r.extend_from_slice(b"en");
-    match op {
-        2 => {
-            r.extend_from_slice(&[2, 0x21, 0, 6]);
-            r.extend_from_slice(b"job-id");
-            r.extend_from_slice(&[0, 4, 0, 0, 0, 7]);
+fn push_ipp_attr(buf: &mut Vec<u8>, tag: u8, name: &str, vals: &[&[u8]]) {
+    for (idx, val) in vals.iter().enumerate() {
+        buf.push(tag);
+        if idx == 0 {
+            buf.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            buf.extend_from_slice(name.as_bytes());
+        } else {
+            buf.extend_from_slice(&0u16.to_be_bytes());
         }
-        _ => {
-            r.extend_from_slice(&[4, 0x23, 0, 13]);
-            r.extend_from_slice(b"printer-state");
-            r.extend_from_slice(&[0, 4, 0, 0, 0, 3]);
+        buf.extend_from_slice(&(val.len() as u16).to_be_bytes());
+        buf.extend_from_slice(val);
+    }
+}
+
+#[derive(Clone)]
+struct FakeJob {
+    id: i32,
+    state: i32,
+    reasons: Vec<String>,
+    user: String,
+}
+
+#[derive(Clone)]
+struct FakePrinter {
+    printer_state: i32,
+    printer_reasons: Vec<String>,
+    printer_message: String,
+    printer_attr_error: bool,
+    jobs: Vec<FakeJob>,
+}
+
+impl Default for FakePrinter {
+    fn default() -> Self {
+        Self { printer_state: 3, printer_reasons: vec!["none".into()], printer_message: String::new(), printer_attr_error: false, jobs: Vec::new() }
+    }
+}
+
+fn parse_req_job_id(body: &[u8]) -> Option<i32> {
+    let mut i = 8usize;
+    while i < body.len() {
+        let tag = body[i];
+        i += 1;
+        if tag == 3 {
+            break;
+        }
+        if tag <= 0x0f {
+            continue;
+        }
+        if i + 2 > body.len() {
+            break;
+        }
+        let nlen = u16::from_be_bytes([body[i], body[i + 1]]) as usize;
+        i += 2;
+        if i + nlen + 2 > body.len() {
+            break;
+        }
+        let name = &body[i..i + nlen];
+        i += nlen;
+        let vlen = u16::from_be_bytes([body[i], body[i + 1]]) as usize;
+        i += 2;
+        if i + vlen > body.len() {
+            break;
+        }
+        let val = &body[i..i + vlen];
+        i += vlen;
+        if name == b"job-id" && val.len() == 4 {
+            return Some(i32::from_be_bytes(val.try_into().unwrap()));
         }
     }
+    None
+}
+
+fn ipp_reply_with(op: u16, reqid: [u8; 4], body: &[u8], st: &FakePrinter) -> Vec<u8> {
+    let mut status = [0u8, 0u8];
+    let mut attrs = Vec::new();
+    match op {
+        2 => {
+            attrs.push(2);
+            push_ipp_attr(&mut attrs, 0x21, "job-id", &[&7i32.to_be_bytes()]);
+        }
+        9 => {
+            let want = parse_req_job_id(body);
+            if let Some(j) = st.jobs.iter().find(|j| want.is_none_or(|id| j.id == id)) {
+                attrs.push(2);
+                push_ipp_attr(&mut attrs, 0x21, "job-id", &[&j.id.to_be_bytes()]);
+                push_ipp_attr(&mut attrs, 0x23, "job-state", &[&j.state.to_be_bytes()]);
+                let rs: Vec<&[u8]> = j.reasons.iter().map(|s| s.as_bytes()).collect();
+                if !rs.is_empty() {
+                    push_ipp_attr(&mut attrs, 0x44, "job-state-reasons", &rs);
+                }
+                if !j.user.is_empty() {
+                    push_ipp_attr(&mut attrs, 0x42, "job-originating-user-name", &[j.user.as_bytes()]);
+                }
+            } else {
+                status = [0x04, 0x06]; // client-error-not-found
+            }
+        }
+        10 => {
+            for j in &st.jobs {
+                if j.state >= 7 {
+                    continue;
+                }
+                attrs.push(2);
+                push_ipp_attr(&mut attrs, 0x21, "job-id", &[&j.id.to_be_bytes()]);
+                push_ipp_attr(&mut attrs, 0x23, "job-state", &[&j.state.to_be_bytes()]);
+                let rs: Vec<&[u8]> = j.reasons.iter().map(|s| s.as_bytes()).collect();
+                if !rs.is_empty() {
+                    push_ipp_attr(&mut attrs, 0x44, "job-state-reasons", &rs);
+                }
+            }
+        }
+        _ => {
+            if st.printer_attr_error {
+                status = [0x05, 0x00]; // server-error-internal-error
+            } else {
+                attrs.push(4);
+                push_ipp_attr(&mut attrs, 0x23, "printer-state", &[&st.printer_state.to_be_bytes()]);
+                let rs: Vec<&[u8]> = st.printer_reasons.iter().map(|s| s.as_bytes()).collect();
+                if !rs.is_empty() {
+                    push_ipp_attr(&mut attrs, 0x44, "printer-state-reasons", &rs);
+                }
+                if !st.printer_message.is_empty() {
+                    push_ipp_attr(&mut attrs, 0x41, "printer-state-message", &[st.printer_message.as_bytes()]);
+                }
+            }
+        }
+    }
+    let mut r = vec![1, 1, status[0], status[1]];
+    r.extend_from_slice(&reqid);
+    r.push(1);
+    push_ipp_attr(&mut r, 0x47, "attributes-charset", &[b"utf-8"]);
+    push_ipp_attr(&mut r, 0x48, "attributes-natural-language", &[b"en"]);
+    r.extend_from_slice(&attrs);
     r.push(3);
     r
 }
@@ -700,14 +920,20 @@ fn ipp_reply(op: u16, reqid: [u8; 4]) -> Vec<u8> {
 type ReqLog = std::sync::Arc<std::sync::Mutex<Vec<(std::time::Instant, u16)>>>;
 
 fn fake_printer() -> (u16, ReqLog) {
+    let (port, log, _) = fake_printer_with(FakePrinter::default());
+    (port, log)
+}
+
+fn fake_printer_with(initial: FakePrinter) -> (u16, ReqLog, std::sync::Arc<std::sync::Mutex<FakePrinter>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let lg = log.clone();
+    let state = std::sync::Arc::new(std::sync::Mutex::new(initial));
+    let (lg, st) = (log.clone(), state.clone());
     std::thread::spawn(move || {
         for conn in l.incoming().flatten() {
-            let lg = lg.clone();
+            let (lg, st) = (lg.clone(), st.clone());
             std::thread::spawn(move || {
                 let mut rd = BufReader::new(conn.try_clone().unwrap());
                 let mut conn = conn;
@@ -751,14 +977,130 @@ fn fake_printer() -> (u16, ReqLog) {
                     }
                     let op = u16::from_be_bytes([body[2], body[3]]);
                     lg.lock().unwrap().push((std::time::Instant::now(), op));
-                    let r = ipp_reply(op, body[4..8].try_into().unwrap());
+                    let snap = st.lock().unwrap().clone();
+                    let r = ipp_reply_with(op, body[4..8].try_into().unwrap(), &body, &snap);
                     let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\n\r\n", r.len());
                     let _ = conn.write_all(&r);
                 }
             });
         }
     });
-    (port, log)
+    (port, log, state)
+}
+
+#[test]
+fn selphy_stopped_printer_with_ahead_zombie_job_reports_printer_error() {
+    let fp = FakePrinter {
+        printer_state: 5,
+        printer_reasons: vec!["paused".into(), "media-empty".into()],
+        printer_message: "Printer error: Paper Feed (No Paper?) (02)".into(),
+        jobs: vec![
+            FakeJob { id: 43, state: 3, reasons: vec!["printer-stopped".into()], user: "alice".into() },
+            FakeJob { id: 47, state: 3, reasons: vec!["none".into()], user: "alice".into() },
+        ],
+        ..Default::default()
+    };
+    let (port, _log, state) = fake_printer_with(fp);
+    // Use port 631-style non-quiet URL or test job_info directly (127.0.0.1 is only quiet if quiet::start was called)
+    let uri = format!("http://127.0.0.1:{port}/ipp/print");
+    let info = cups::job_info(&uri, 47).unwrap();
+    let (msg, done) = cups::job_message(&info);
+    assert!(!done);
+    assert!(!msg.contains("ahead"), "must not blame another job ahead when printer is stopped: {msg}");
+    assert!(msg.contains("Paper Feed (No Paper?) (02)"), "must surface printer-state-message: {msg}");
+
+    // Queue paused without error message or media error
+    {
+        let mut s = state.lock().unwrap();
+        s.printer_reasons = vec!["paused".into()];
+        s.printer_message.clear();
+    }
+    let (msg, done) = cups::job_message(&cups::job_info(&uri, 47).unwrap());
+    assert!(!done);
+    assert!(!msg.contains("ahead"), "{msg}");
+    assert!(msg.to_lowercase().contains("paused"), "{msg}");
+
+    // Printer stopped with media-empty and no message
+    {
+        let mut s = state.lock().unwrap();
+        s.printer_reasons = vec!["media-empty".into()];
+        s.printer_message.clear();
+    }
+    let (msg, done) = cups::job_message(&cups::job_info(&uri, 47).unwrap());
+    assert!(!done);
+    assert!(!msg.contains("ahead"), "{msg}");
+    assert!(msg.to_lowercase().contains("stopped"), "{msg}");
+
+    // Printer idle, ahead job 43 is held (4)
+    {
+        let mut s = state.lock().unwrap();
+        s.printer_state = 3;
+        s.printer_reasons = vec!["none".into()];
+        s.jobs[0].state = 4;
+        s.jobs[0].reasons = vec!["job-hold-until-specified".into()];
+    }
+    let (msg, done) = cups::job_message(&cups::job_info(&uri, 47).unwrap());
+    assert!(!done);
+    assert!(msg.contains("43"), "should name blocking job id 43: {msg}");
+    assert!(msg.contains("paused") || msg.contains("stuck"), "should indicate ahead job 43 is paused/stuck: {msg}");
+
+    // Printer processing, ahead job 43 is actively processing (5)
+    {
+        let mut s = state.lock().unwrap();
+        s.printer_state = 4;
+        s.jobs[0].state = 5;
+        s.jobs[0].reasons = vec!["job-printing".into()];
+    }
+    let (msg, done) = cups::job_message(&cups::job_info(&uri, 47).unwrap());
+    assert!(!done);
+    assert!(msg.contains("43") && msg.contains("ahead"), "should name active ahead job 43: {msg}");
+}
+
+#[test]
+fn job_info_picks_lowest_ahead_job_and_survives_printer_query_error() {
+    let fp = FakePrinter {
+        printer_state: 3,
+        printer_reasons: vec!["none".into()],
+        printer_message: String::new(),
+        jobs: vec![
+            FakeJob { id: 49, state: 3, reasons: vec!["none".into()], user: "alice".into() },
+            FakeJob { id: 43, state: 3, reasons: vec!["none".into()], user: "alice".into() },
+            FakeJob { id: 41, state: 4, reasons: vec!["job-hold-until-specified".into()], user: "bob".into() },
+            FakeJob { id: 47, state: 3, reasons: vec!["none".into()], user: "alice".into() },
+        ],
+        ..Default::default()
+    };
+    let (port, _log, state) = fake_printer_with(fp);
+    let uri = format!("http://127.0.0.1:{port}/ipp/print");
+    let info = cups::job_info(&uri, 47).unwrap();
+    assert_eq!(info.ahead.as_ref().map(|a| a.id), Some(41));
+    let (msg, done) = cups::job_message(&info);
+    assert!(!done && msg.contains("41") && msg.contains("paused/stuck"), "{msg}");
+
+    // NotFound from Get-Job-Attributes still maps to Printed (PreserveJobHistory No)
+    assert_eq!(cups::job_info(&uri, 999).unwrap().state, 9);
+
+    // Best-effort printer query: even if Get-Printer-Attributes fails with an IPP error, job_info succeeds
+    {
+        let mut s = state.lock().unwrap();
+        s.printer_attr_error = true;
+        s.jobs.retain(|j| j.id != 41);
+    }
+    let info = cups::job_info(&uri, 47).unwrap();
+    assert_eq!(info.ahead.as_ref().map(|a| a.id), Some(43));
+    assert_eq!(info.printer_state, 0);
+}
+
+#[test]
+fn confirm_quiet_unknown_printer_state_never_claims_printed() {
+    for unknown_state in [0, 1, 2, 6, 99] {
+        let (port, _log, _st) = fake_printer_with(FakePrinter { printer_state: unknown_state, ..Default::default() });
+        let uri = format!("http://127.0.0.1:{port}/ipp/print");
+        let mut said = Vec::new();
+        cups::confirm_quiet_with(&uri, std::time::Duration::from_millis(10), |m| said.push(m));
+        let last = said.last().expect("status reported");
+        assert!(!last.contains("Printed"), "unknown printer-state {unknown_state} must not claim Printed, got: {last}");
+    }
 }
 
 fn selphy_caps() -> (cups::Caps, cups::Media) {

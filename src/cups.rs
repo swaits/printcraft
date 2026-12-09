@@ -101,7 +101,9 @@ fn strs(v: &IppValue) -> Vec<String> {
             IppValue::Keyword(k) => Some(k.to_string()),
             IppValue::MimeMediaType(m) => Some(m.to_string()),
             IppValue::NameWithoutLanguage(n) => Some(n.to_string()),
+            IppValue::NameWithLanguage { name, .. } => Some(name.to_string()),
             IppValue::TextWithoutLanguage(t) => Some(t.to_string()),
+            IppValue::TextWithLanguage { text, .. } => Some(text.to_string()),
             IppValue::Uri(u) => Some(u.to_string()),
             _ => None,
         })
@@ -473,7 +475,7 @@ pub fn confirm_quiet_with(printer_uri: &str, recheck: Duration, mut report: impl
             }
             Ok(4) => return report("Still printing. Check the printer's screen.".into()),
             Ok(5) => return report("The printer stopped. Check its screen (paper, ink or a jam).".into()),
-            Ok(_) => return report("Printed".into()),
+            Ok(_) => return report("Printer status unknown. Check the printer's screen.".into()),
             Err(_) => return report("The printer isn't responding. Check its screen, or turn it off and on.".into()),
         }
     }
@@ -486,6 +488,14 @@ pub fn login_name() -> String {
 
 // ---------------------------------------------------------------- job progress
 
+/// An unfinished job with a lower id sitting ahead of the watched job on the same printer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AheadJob {
+    pub id: i32,
+    pub state: u32,
+    pub reasons: Vec<String>,
+}
+
 /// What the printer or CUPS says about one job.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JobInfo {
@@ -494,27 +504,104 @@ pub struct JobInfo {
     pub reasons: Vec<String>,
     /// job-state-message / printer-state-message, whichever says why.
     pub message: String,
-    /// Another unfinished job with a lower id is queued on the same printer.
-    pub ahead: bool,
+    /// Lowest-id unfinished job with a lower id queued on the same printer.
+    pub ahead: Option<AheadJob>,
     /// The printer (or CUPS) did not answer the last few polls.
     pub silent: bool,
     /// Who the job is filed under (job-originating-user-name).
     pub user: String,
+    /// IPP printer-state: 3 idle, 4 processing, 5 stopped (0 when not queried or unknown).
+    pub printer_state: u32,
+    pub printer_reasons: Vec<String>,
+    pub printer_message: String,
+}
+
+fn is_paused_reason(r: &str) -> bool {
+    r == "paused" || r == "moving-to-paused" || r.starts_with("paused-")
+}
+
+fn is_conn_reason(r: &str) -> bool {
+    r.starts_with("connecting-to-")
+        || r.starts_with("timed-out")
+        || r.starts_with("unreachable")
+        || r.starts_with("offline-report")
+}
+
+fn is_printer_blocker_reason(r: &str) -> bool {
+    if r == "none" || r.is_empty() || is_conn_reason(r) {
+        return false;
+    }
+    is_paused_reason(r)
+        || r.starts_with("media-empty")
+        || r.starts_with("media-needed")
+        || r.starts_with("marker-supply-empty")
+        || r.starts_with("media-jam")
+        || r.starts_with("door-open")
+        || r.starts_with("cover-open")
+        || r.starts_with("offline")
+        || r == "error"
+        || r.ends_with("-error")
+}
+
+fn is_job_stuck(state: i32, reasons: &[String]) -> bool {
+    state == 6 || reasons.iter().any(|r| r.starts_with("printer-stopped") || is_conn_reason(r))
 }
 
 /// Plain words for a job's state and whether the job has reached its end (polling stops).
 pub fn job_message(i: &JobInfo) -> (String, bool) {
-    let has = |r: &str| i.reasons.iter().any(|x| x.starts_with(r));
-    let stuck = i.silent || i.state == 6 || has("printer-stopped") || has("offline-report") || has("connecting-to-printer");
     let why = i.message.trim();
     match i.state {
-        9 => ("Printed".into(), true),
-        7 => ("Canceled".into(), true),
-        8 => (if why.is_empty() { "Failed".into() } else { format!("Failed: {why}") }, true),
-        _ if stuck => ("The printer isn't responding. Check its screen, or turn it off and on.".into(), false),
+        9 => return ("Printed".into(), true),
+        7 => return ("Canceled".into(), true),
+        8 => return (if why.is_empty() { "Failed".into() } else { format!("Failed: {why}") }, true),
+        _ => {}
+    }
+
+    if i.silent {
+        return ("The printer isn't responding. Check its screen, or turn it off and on.".into(), false);
+    }
+
+    let has_job_stopped = i.state == 6 || i.reasons.iter().any(|r| r.starts_with("printer-stopped"));
+    let has_paused = i.printer_reasons.iter().any(|r| is_paused_reason(r));
+    let has_non_pause_blocker = i.printer_reasons.iter().any(|r| is_printer_blocker_reason(r) && !is_paused_reason(r));
+    let has_conn_reason = i.reasons.iter().any(|r| is_conn_reason(r)) || i.printer_reasons.iter().any(|r| is_conn_reason(r));
+    let printer_blocked = i.printer_state == 5 || has_paused || has_non_pause_blocker || has_job_stopped;
+    let pmsg = i.printer_message.trim();
+
+    if has_conn_reason && !has_paused && !has_non_pause_blocker && !has_job_stopped {
+        if i.printer_state == 5 && !pmsg.is_empty() {
+            return (format!("Printer stopped: {pmsg}"), false);
+        }
+        return (
+            if pmsg.is_empty() {
+                "The printer isn't responding. Check its screen, or turn it off and on.".into()
+            } else {
+                format!("The printer isn't responding: {pmsg}")
+            },
+            false,
+        );
+    }
+
+    if printer_blocked {
+        if !pmsg.is_empty() {
+            return (format!("Printer stopped: {pmsg}"), false);
+        }
+        if has_paused && !has_non_pause_blocker && !has_job_stopped {
+            return ("Printer queue is paused".into(), false);
+        }
+        return ("The printer stopped — check its screen (paper, ink, or a jam)".into(), false);
+    }
+
+    match i.state {
         5 => ("Printing…".into(), false),
         4 => ("Waiting: this job is on hold".into(), false),
-        3 if i.ahead => ("Waiting: another job is ahead of this one".into(), false),
+        3 => match &i.ahead {
+            Some(a) if a.state == 4 || a.state == 6 || a.reasons.iter().any(|r| r.starts_with("printer-stopped")) => {
+                (format!("Waiting: job {} is paused/stuck ahead of this one", a.id), false)
+            }
+            Some(a) => (format!("Waiting: job {} is ahead of this one", a.id), false),
+            None => ("Waiting for the printer…".into(), false),
+        },
         _ => ("Waiting for the printer…".into(), false),
     }
 }
@@ -526,12 +613,35 @@ fn job_request(printer_uri: &str, id: i32, timeout: Duration) -> Result<IppReque
     send(printer_uri, timeout, req)
 }
 
-/// Get-Job-Attributes (plus a look at the queue for jobs ahead), with short timeouts.
+fn printer_status(printer_uri: &str, timeout: Duration) -> Option<(u32, Vec<String>, String)> {
+    let op = IppOperationBuilder::get_printer_attributes(uri(printer_uri).ok()?)
+        .attributes(["printer-state", "printer-state-reasons", "printer-state-message"])
+        .build()
+        .ok()?;
+    let resp = send(printer_uri, timeout, op).ok()?;
+    if !resp.header().status_code().is_success() {
+        return None;
+    }
+    let state = get(resp.attributes(), "printer-state")
+        .and_then(|v| ints(v).first().copied())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let reasons = get(resp.attributes(), "printer-state-reasons").map(strs).unwrap_or_default();
+    let message = get(resp.attributes(), "printer-state-message")
+        .map(strs)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|m| !m.trim().is_empty())
+        .unwrap_or_default();
+    Some((state, reasons, message))
+}
+
+/// Get-Job-Attributes (plus printer state and queue ahead when pending or stuck), with short timeouts.
 pub fn job_info(printer_uri: &str, id: i32) -> Result<JobInfo, String> {
     let t = Duration::from_secs(4);
     let resp = job_request(printer_uri, id, t)?;
     if !resp.header().status_code().is_success() {
-        // A finished job eventually leaves the history: "not found" means it is over; anything else is an error.
+        // A finished job eventually leaves the history (e.g. CUPS PreserveJobHistory No): "not found" means it is over; anything else is an error.
         if format!("{:?}", resp.header().status_code()).contains("NotFound") {
             return Ok(JobInfo { state: 9, ..JobInfo::default() });
         }
@@ -544,19 +654,42 @@ pub fn job_info(printer_uri: &str, id: i32) -> Result<JobInfo, String> {
     reasons.extend(s("job-printer-state-reasons"));
     let message = s("job-printer-state-message").into_iter().chain(s("job-state-message")).find(|m| !m.trim().is_empty()).unwrap_or_default();
     let user = s("job-originating-user-name").into_iter().next().unwrap_or_default();
-    let mut info = JobInfo { state, reasons, message, ahead: false, silent: false, user };
+    let mut info = JobInfo { state, reasons, message, ahead: None, silent: false, user, printer_state: 0, printer_reasons: Vec::new(), printer_message: String::new() };
+    if state == 3 || is_job_stuck(state, &info.reasons) {
+        if let Some((ps, pr, pm)) = printer_status(printer_uri, t) {
+            info.printer_state = ps;
+            info.printer_reasons = pr;
+            info.printer_message = pm;
+        }
+    }
     if state == 3 {
-        info.ahead = jobs_ahead(printer_uri, id, t).unwrap_or(false);
+        info.ahead = jobs_ahead(printer_uri, id, t).ok().flatten();
     }
     Ok(info)
 }
 
-fn jobs_ahead(printer_uri: &str, id: i32, timeout: Duration) -> Result<bool, String> {
+fn jobs_ahead(printer_uri: &str, id: i32, timeout: Duration) -> Result<Option<AheadJob>, String> {
     let mut req = IppOperationBuilder::get_jobs(uri(printer_uri)?).build().map_err(|e| e.to_string())?.into_ipp_request();
     req.attributes_mut().add(DelimiterTag::OperationAttributes, attr("which-jobs", IppValue::new_keyword("not-completed").map_err(|e| e.to_string())?)?);
-    req.attributes_mut().add(DelimiterTag::OperationAttributes, attr("requested-attributes", IppValue::new_keyword("job-id").map_err(|e| e.to_string())?)?);
+    let want = IppValue::Array(["job-id", "job-state", "job-state-reasons"].iter().filter_map(|s| IppValue::new_keyword(*s).ok()).collect());
+    req.attributes_mut().add(DelimiterTag::OperationAttributes, attr("requested-attributes", want)?);
     let resp = send(printer_uri, timeout, req)?;
-    Ok(resp.attributes().groups_of(DelimiterTag::JobAttributes).any(|g| g.get("job-id").and_then(|a| a.value().as_integer().copied()).is_some_and(|j| j < id)))
+    if !resp.header().status_code().is_success() {
+        return Err(format!("{:?}", resp.header().status_code()));
+    }
+    Ok(resp
+        .attributes()
+        .groups_of(DelimiterTag::JobAttributes)
+        .filter_map(|g| {
+            let jid = g.get("job-id").and_then(|a| ints(a.value()).first().copied())?;
+            let state = g.get("job-state").and_then(|a| ints(a.value()).first().copied()).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+            (jid < id && !matches!(state, 7..=9)).then(|| AheadJob {
+                id: jid,
+                state,
+                reasons: g.get("job-state-reasons").map(|a| strs(a.value())).unwrap_or_default(),
+            })
+        })
+        .min_by_key(|a| a.id))
 }
 
 /// Poll `fetch` every `every` until the job is over (printed, canceled, failed) or `give_up_after` polls; each
