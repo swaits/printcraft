@@ -16,7 +16,7 @@ pub struct PrinterPrefs {
     pub per_sheet: Option<usize>,
     pub border: Option<String>,
     pub marks: Option<bool>,
-    /// Use perceptual rendering intent instead of automatic selection.
+    /// Use perceptual rendering intent instead of relative colorimetric.
     #[serde(default)]
     pub perceptual: bool,
     /// Profile file name per paper ("<w>x<h>" or "<w>x<h>|<media-type>"); empty means none.
@@ -105,10 +105,6 @@ impl Store {
         toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    pub fn load(path: &Path) -> Store {
-        Self::try_load(path).unwrap_or_default()
-    }
-
     pub fn save(&self, path: &Path) -> Result<(), String> {
         struct TmpCleanup(Option<PathBuf>);
         impl Drop for TmpCleanup {
@@ -171,9 +167,8 @@ mod tests {
         let path = dir.join("printers.toml");
         s.save(&path).unwrap();
         assert_eq!(Store::try_load(&path), Ok(s.clone()));
-        assert_eq!(Store::load(&path), s);
         assert!(s.printers.contains_key("743d2710-2b6c-4fbe-8a04-5003cff637ba"), "uuid key normalised");
-        let back = Store::load(&path);
+        let back = Store::try_load(&path).unwrap();
         assert_eq!((back.last_printer_name.as_deref(), back.last_folder.as_deref()), (Some("Canon_SELPHY_CP1500"), Some("/home/x/Pictures/Trip 1")));
         assert!(back.printers["743d2710-2b6c-4fbe-8a04-5003cff637ba"].perceptual);
         assert!(!back.printers["name:Kitchen: HP"].perceptual);
@@ -194,7 +189,6 @@ mod tests {
         let dir = temp_dir("missing");
         let missing = dir.join("nope.toml");
         assert_eq!(Store::try_load(&missing), Ok(Store::default()));
-        assert_eq!(Store::load(&missing), Store::default());
         assert!(!missing.exists());
     }
 
@@ -210,8 +204,6 @@ mod tests {
         assert!(!err.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid, "try_load must preserve invalid file");
 
-        assert_eq!(Store::load(&path), Store::default());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid, "load wrapper must preserve invalid file");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

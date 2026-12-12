@@ -202,22 +202,25 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
 }
 
 fn decode_raw(data: &[u8]) -> Result<Image, String> {
-    let (img, gray) = if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+    let (img, gray, alpha) = if data.starts_with(&[0x89, b'P', b'N', b'G']) {
         decode_png(data)?
     } else if data.starts_with(&[0xFF, 0xD8]) {
-        decode_jpeg(data)?
+        let (img, gray) = decode_jpeg(data)?;
+        (img, gray, None)
     } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
         decode_tiff(data)?
     } else {
         return Err("unsupported file type (need PNG, TIFF, JPEG, HEIC or AVIF)".into());
     };
-    Ok(crate::source::settle(img, gray))
+    crate::source::settle_alpha(img, gray, alpha)
 }
 
-/// Expand samples of any channel layout to RGB16, dropping alpha by compositing on white.
-fn to_rgb16(samples: &[u16], channels: usize, max: u32) -> Vec<u16> {
+/// Expand samples of any channel layout to RGB16, with the alpha channel (if any) apart, also 16 bit.
+fn to_rgb16(samples: &[u16], channels: usize, max: u32) -> (Vec<u16>, Option<Vec<u16>>) {
     let scale = |v: u16| (v as u32 * 65535 / max) as u16;
     let mut out = Vec::with_capacity(samples.len() / channels * 3);
+    let has_alpha = channels == 2 || channels >= 4;
+    let mut alpha = Vec::with_capacity(if has_alpha { samples.len() / channels } else { 0 });
     for px in samples.chunks_exact(channels) {
         let (rgb, a) = match channels {
             1 => ([px[0]; 3], None),
@@ -225,18 +228,10 @@ fn to_rgb16(samples: &[u16], channels: usize, max: u32) -> Vec<u16> {
             3 => ([px[0], px[1], px[2]], None),
             _ => ([px[0], px[1], px[2]], Some(px[3])),
         };
-        for c in rgb {
-            let c = scale(c) as u32;
-            out.push(match a {
-                Some(a) => {
-                    let a = scale(a) as u32;
-                    ((c * a + 65535 * (65535 - a)) / 65535) as u16
-                }
-                None => c as u16,
-            });
-        }
+        out.extend(rgb.map(scale));
+        alpha.extend(a.map(scale));
     }
-    out
+    (out, has_alpha.then_some(alpha))
 }
 
 /// Adobe RGB profile and note for a photo whose only color information is the camera's EXIF tags.
@@ -245,25 +240,31 @@ fn exif_adobe(data: &[u8]) -> Option<(Vec<u8>, String)> {
     (exif_color(data) == ExifColor::AdobeRgb).then(|| rgb_profile_bytes(ADOBE_RGB, Curve::Gamma(563.0 / 256.0))).flatten().map(|p| (p, "Photo: Adobe RGB (from the camera's color tag)".to_string()))
 }
 
-fn decode_png(data: &[u8]) -> Result<(Image, bool), String> {
+fn decode_png(data: &[u8]) -> Result<(Image, bool, Option<crate::source::Alpha>), String> {
     let mut dec = png::Decoder::new(Cursor::new(data));
     dec.set_transformations(png::Transformations::EXPAND);
     let mut reader = dec.read_info().map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; reader.output_buffer_size().ok_or("image too large")?];
     let fr = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let info = reader.info();
-    // PNG 3rd edition: cICP takes precedence over iCCP.
-    let icc = if info.coding_independent_code_points.is_some() {
-        png_implicit_profile(info)?
-    } else {
-        match info.icc_profile.as_ref() {
+    // PNG 3rd edition: cICP takes precedence over iCCP; code points we cannot read leave the rest to decide.
+    use crate::source::Cicp;
+    let cicp = match &info.coding_independent_code_points {
+        Some(c) => crate::source::cicp(c.color_primaries, c.transfer_function)?,
+        None => Cicp::Unknown,
+    };
+    let known_cicp = cicp != Cicp::Unknown;
+    let icc = match cicp {
+        Cicp::Srgb => None,
+        Cicp::Profile(p, _) => Some(p),
+        Cicp::Unknown => match info.icc_profile.as_ref() {
             Some(c) => Some(c.to_vec()),
-            None => png_implicit_profile(info)?,
-        }
+            None => png_implicit_profile(info),
+        },
     };
     let ch = fr.color_type.samples();
     let gray = ch <= 2;
-    let bare = icc.is_none() && info.srgb.is_none() && info.coding_independent_code_points.is_none() && info.icc_profile.is_none() && info.gamma().is_none() && info.chromaticities().is_none();
+    let bare = icc.is_none() && info.srgb.is_none() && !known_cicp && info.icc_profile.is_none() && info.gamma().is_none() && info.chromaticities().is_none();
     let (icc, note) = match bare.then(|| exif_adobe(data)).flatten().filter(|_| !gray) {
         Some((p, n)) => (Some(p), Some(n)),
         None => (icc, None),
@@ -276,23 +277,22 @@ fn decode_png(data: &[u8]) -> Result<(Image, bool), String> {
             png::BitDepth::Sixteen => raw.par_chunks(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect(),
             _ => raw.par_iter().map(|&v| v as u16 * 257).collect(),
         };
-        return Ok((Image { w: fr.width as usize, h: fr.height as usize, rgb, icc, note }, false));
+        return Ok((Image { w: fr.width as usize, h: fr.height as usize, rgb, icc, note }, false, None));
     }
     let (samples, max): (Vec<u16>, u32) = match fr.bit_depth {
         png::BitDepth::Sixteen => (buf[..fr.buffer_size()].chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect(), 65535),
         _ => (buf[..fr.buffer_size()].iter().map(|&v| v as u16).collect(), 255),
     };
-    Ok((Image { w: fr.width as usize, h: fr.height as usize, rgb: to_rgb16(&samples, ch, max), icc, note }, gray))
+    let (rgb, a) = to_rgb16(&samples, ch, max);
+    let alpha = a.map(|a| crate::source::Alpha { a, premultiplied: false });
+    Ok((Image { w: fr.width as usize, h: fr.height as usize, rgb, icc, note }, gray, alpha))
 }
 
-/// Profiles implied by cICP, sRGB, or (only when nothing else is present) gAMA/cHRM.
-fn png_implicit_profile(info: &png::Info) -> Result<Option<Vec<u8>>, String> {
+/// Profiles implied by sRGB or (only when nothing else is present) gAMA/cHRM.
+fn png_implicit_profile(info: &png::Info) -> Option<Vec<u8>> {
     use crate::color::{rgb_profile_bytes, Curve, REC709};
-    if let Some(c) = &info.coding_independent_code_points {
-        return crate::source::cicp_profile(c.color_primaries, c.transfer_function);
-    }
     if info.srgb.is_some() {
-        return Ok(None);
+        return None;
     }
     let gamma = info.gamma().map(|g| g.into_value() as f64);
     let prim = info.chromaticities().map(|c| {
@@ -300,7 +300,7 @@ fn png_implicit_profile(info: &png::Info) -> Result<Option<Vec<u8>>, String> {
         ([f(c.red), f(c.green), f(c.blue)], f(c.white))
     });
     if gamma.is_none() && prim.is_none() {
-        return Ok(None);
+        return None;
     }
     let ((r, g, b), w) = match prim {
         Some(([r, g, b], w)) => ((r, g, b), w),
@@ -310,7 +310,7 @@ fn png_implicit_profile(info: &png::Info) -> Result<Option<Vec<u8>>, String> {
         Some(g) if g > 0.0 => Curve::Gamma(1.0 / g),
         _ => Curve::Srgb,
     };
-    Ok(rgb_profile_bytes(((r, g, b), w), curve))
+    rgb_profile_bytes(((r, g, b), w), curve)
 }
 
 /// Adobe APP14 present? (Adobe CMYK/YCCK files store ink inverted.)
@@ -368,12 +368,12 @@ fn decode_jpeg(data: &[u8]) -> Result<(Image, bool), String> {
         jpeg_decoder::PixelFormat::L16 => {
             let max = (1u32 << jpeg_precision(data).clamp(9, 16)) - 1;
             let g: Vec<u16> = px.chunks_exact(2).map(|b| (u16::from_ne_bytes([b[0], b[1]]) as u32 * 65535 / max).min(65535) as u16).collect();
-            (to_rgb16(&g, 1, 65535), true)
+            (to_rgb16(&g, 1, 65535).0, true)
         }
         f => {
             let (ch, gray) = if f == jpeg_decoder::PixelFormat::L8 { (1, true) } else { (3, false) };
             let samples: Vec<u16> = px.iter().map(|&v| v as u16).collect();
-            (to_rgb16(&samples, ch, 255), gray)
+            (to_rgb16(&samples, ch, 255).0, gray)
         }
     };
     // No embedded profile: the camera's EXIF color tags decide between sRGB and Adobe RGB.
@@ -384,13 +384,15 @@ fn decode_jpeg(data: &[u8]) -> Result<(Image, bool), String> {
     Ok((Image { w, h, rgb, icc, note }, gray))
 }
 
-fn decode_tiff(data: &[u8]) -> Result<(Image, bool), String> {
+fn decode_tiff(data: &[u8]) -> Result<(Image, bool, Option<crate::source::Alpha>), String> {
     use tiff::decoder::{Decoder, DecodingResult};
     use tiff::tags::Tag;
     use tiff::ColorType;
     let mut dec = Decoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
     let (w, h) = dec.dimensions().map_err(|e| e.to_string())?;
     let icc = dec.get_tag_u8_vec(Tag::Unknown(34675)).ok().filter(|v| !v.is_empty());
+    // ExtraSamples 1 = associated (premultiplied) alpha; 2 or absent = straight
+    let premultiplied = dec.get_tag_u16_vec(Tag::ExtraSamples).ok().and_then(|v| v.first().copied()) == Some(1);
     let ct = dec.colortype().map_err(|e| e.to_string())?;
     let ch = match ct {
         ColorType::Gray(_) => 1,
@@ -409,5 +411,7 @@ fn decode_tiff(data: &[u8]) -> Result<(Image, bool), String> {
         Some((p, n)) => (Some(p), Some(n)),
         None => (icc, None),
     };
-    Ok((Image { w: w as usize, h: h as usize, rgb: to_rgb16(&samples, ch, max), icc, note }, gray))
+    let (rgb, a) = to_rgb16(&samples, ch, max);
+    let alpha = a.map(|a| crate::source::Alpha { a, premultiplied });
+    Ok((Image { w: w as usize, h: h as usize, rgb, icc, note }, gray, alpha))
 }

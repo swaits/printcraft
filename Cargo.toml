@@ -25,6 +25,7 @@ libheif-rs = { version = "3", default-features = false, features = ["v1_21"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["event", "fs", "pipe"] }
 raw-window-handle = "0.6"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = { version = "0.31", features = ["system"] }

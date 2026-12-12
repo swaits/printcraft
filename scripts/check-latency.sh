@@ -5,5 +5,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 for b in open proxy_build rotate crop_zoom_frame; do
-  prlimit --core=1:1 -- nice -n 19 cargo bench --bench hot -- "hot::hot::$b*"
+  prlimit --core=1:1 -- cargo bench --bench hot -- "hot::hot::$b*"
 done

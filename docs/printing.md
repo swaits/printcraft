@@ -22,10 +22,10 @@ hard-coded.
 
 ## The sheet
 
-The preview is the exact sheet that comes out. The sidebar, top to bottom:
+The preview shows the planned sheet and crop. The sidebar, top to bottom:
 Photo (Open, file name, size), Printer (plus Calibrate on canvas queues),
 Layout (Paper, Print size, Zoom, Per sheet, Border, Cut marks), Color
-(Profile, Soft proof), then Copies and **Print**.
+(Profile, Intent, Soft proof), then Copies and **Print**.
 
 - **Paper** is the paper loaded in the printer, in plain names ("4 × 6 in",
   Letter, A4).
@@ -57,7 +57,7 @@ Layout (Paper, Print size, Zoom, Per sheet, Border, Cut marks), Color
 
 Everything about the sheet is remembered per printer (by its uuid) in
 `~/.config/printcraft/printers.toml`: paper, print size, per-sheet count,
-border, cut marks, the color profile per paper (and per paper type when the
+border, cut marks, rendering intent, the color profile per paper (and per paper type when the
 printer reports one), calibration, the last printer and the folder photos were
 opened from. Not remembered: crop, zoom, rotation, copies. A different loaded
 paper wins; a size that no longer fits falls back to the whole sheet.
@@ -67,7 +67,9 @@ paper wins; a size that no longer fits falls back to the whole sheet.
 After **Print** the job is followed (Get-Job-Attributes every 2 s) and the
 status line shows its real state: Printing…, Printed, Waiting: another job is
 ahead of this one, The printer isn't responding…, Canceled, or
-Failed: reason. Jobs are filed under your login name.
+Failed with a reason. Jobs are filed under your login name.
+For quiet devices the app waits before checking printer state. An idle
+device cannot confirm a particular job, so check the print itself.
 
 ## Canon SELPHY (Gutenprint)
 
@@ -105,7 +107,9 @@ B its top, C its right, D its bottom. Driverless printers are not calibrated.
 - `printcraft --dry-run-print PHOTO --printer QUEUE --out OUT.png [--size KEY]`
   — run the Print button's pipeline (remembered choices and calibration from
   `PRINTCRAFT_SETTINGS` or `printers.toml`, capabilities from CUPS), write the
-  raster the device would receive, print the job attributes; nothing is sent.
+  raster before encoding and report the job attributes without printing.
+  The PNG contains device values when a printer profile is selected. Use
+  Soft proof to judge appearance.
 - `printcraft --ruler-chart OUT.png [--canvas [QUEUE|FILE.ppd]]` — write the
   ruler chart matching the paper.
 - `PRINTCRAFT_PROBE=1 printcraft` — read-only: Get-Printer-Attributes against

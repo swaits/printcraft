@@ -10,26 +10,104 @@ use rayon::prelude::*;
 pub const DAMAGED: &str = "This photo's color information is damaged; treating it as standard sRGB.";
 pub const HDR: &str = "This is an HDR photo; PrintCraft can't print HDR photos yet.";
 
-/// Profile implied by ITU-T H.273 code points (PNG cICP, HEIF/AVIF nclx). `None` means sRGB. HDR transfers are refused.
-pub fn cicp_profile(primaries: u8, transfer: u8) -> Result<Option<Vec<u8>>, String> {
+/// What ITU-T H.273 code points (PNG cICP, HEIF/AVIF nclx) say about a photo's color.
+#[derive(Debug, PartialEq)]
+pub enum Cicp {
+    /// BT.709 primaries with the sRGB curve: plain sRGB, no profile needed.
+    Srgb,
+    /// A profile built from the code points, with the name of its primaries.
+    Profile(Vec<u8>, &'static str),
+    /// Unspecified or not supported here: the file's other color information (or sRGB) decides.
+    Unknown,
+}
+
+/// Read H.273 code points. HDR transfers are refused; anything not recognised is `Unknown`, never guessed.
+pub fn cicp(primaries: u8, transfer: u8) -> Result<Cicp, String> {
     if matches!(transfer, 16 | 18) {
         return Err(HDR.into());
     }
     let curve = match transfer {
+        13 => Curve::Srgb,
         8 => Curve::Linear,
         1 | 6 | 14 | 15 => Curve::Bt709,
         4 => Curve::Gamma(2.2),
         5 => Curve::Gamma(2.8),
         7 => Curve::Smpte240,
-        _ => Curve::Srgb,
+        _ => return Ok(Cicp::Unknown),
     };
-    Ok(match primaries {
-        1 if matches!(curve, Curve::Srgb) => None, // BT.709 primaries with an sRGB-like transfer
-        1 => color::rgb_profile_bytes(REC709, curve),
-        12 => color::rgb_profile_bytes(P3, curve),
-        9 => color::rgb_profile_bytes(BT2020, curve),
-        _ => None,
-    })
+    let (prim, name) = match primaries {
+        1 if matches!(curve, Curve::Srgb) => return Ok(Cicp::Srgb),
+        1 => (REC709, "BT.709"),
+        12 => (P3, "Display P3"),
+        9 => (BT2020, "BT.2020"),
+        _ => return Ok(Cicp::Unknown),
+    };
+    Ok(color::rgb_profile_bytes(prim, curve).map_or(Cicp::Unknown, |p| Cicp::Profile(p, name)))
+}
+
+/// Alpha from a decoder, 16 bit, one per pixel; `premultiplied` when the color samples were already multiplied by it.
+pub struct Alpha {
+    pub a: Vec<u16>,
+    pub premultiplied: bool,
+}
+
+/// `settle`, then any transparency composited on white paper in linear light, through the photo's own settled profile
+/// (sRGB when untagged or gray). Opaque pixels are left exactly as decoded.
+pub fn settle_alpha(mut img: Image, gray: bool, alpha: Option<Alpha>) -> Result<Image, String> {
+    let Some(Alpha { a, premultiplied }) = alpha else { return Ok(settle(img, gray)) };
+    if premultiplied {
+        for (px, &a) in img.rgb.chunks_exact_mut(3).zip(&a) {
+            if a > 0 && a < 65535 {
+                px.iter_mut().for_each(|c| *c = ((*c as u32 * 65535 + a as u32 / 2) / a as u32).min(65535) as u16);
+            }
+        }
+    }
+    let mut img = settle(img, gray);
+    on_white(&mut img.rgb, img.icc.as_deref(), &a).ok_or("Cannot blend transparency through this color profile. Export the photo on white first.")?;
+    Ok(img)
+}
+
+/// Straight-alpha pixels over white: mixed in D50 XYZ (linear light) and sent back through the same profile.
+fn on_white(rgb: &mut [u16], icc: Option<&[u8]>, alpha: &[u16]) -> Option<()> {
+    let mut idx = Vec::new();
+    for (i, &a) in alpha.iter().enumerate() {
+        match a {
+            0 => rgb[i * 3..i * 3 + 3].fill(65535),
+            65535 => {}
+            _ => idx.push(i),
+        }
+    }
+    if idx.is_empty() {
+        return Some(());
+    }
+    let mut px: Vec<[u16; 3]> = idx.iter().map(|&i| [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]]).collect();
+    let band = px.len().div_ceil(rayon::current_num_threads() * 2).max(1);
+    px.par_chunks_mut(band).zip(idx.par_chunks(band)).try_for_each(|(p, ix)| {
+        let ctx = ThreadContext::new();
+        let src = match icc {
+            Some(i) => Profile::new_icc_context(&ctx, i).ok()?,
+            None => Profile::new_srgb_context(&ctx),
+        };
+        let xyz = Profile::new_xyz_context(&ctx);
+        let fwd: Transform<[u16; 3], [f64; 3], ThreadContext> =
+            Transform::new_context(ctx.clone(), &src, PixelFormat::RGB_16, &xyz, PixelFormat::XYZ_DBL, Intent::RelativeColorimetric).ok()?;
+        let back: Transform<[f64; 3], [u16; 3], ThreadContext> =
+            Transform::new_context(ctx.clone(), &xyz, PixelFormat::XYZ_DBL, &src, PixelFormat::RGB_16, Intent::RelativeColorimetric).ok()?;
+        let mut w = [[0f64; 3]];
+        fwd.transform_pixels(&[[65535; 3]], &mut w);
+        let mut x = vec![[0f64; 3]; p.len()];
+        fwd.transform_pixels(p, &mut x);
+        for (v, &i) in x.iter_mut().zip(ix) {
+            let a = alpha[i] as f64 / 65535.0;
+            (0..3).for_each(|k| v[k] = v[k] * a + w[0][k] * (1.0 - a));
+        }
+        back.transform_pixels(&x, p);
+        Some(())
+    })?;
+    for (p, &i) in px.iter().zip(&idx) {
+        rgb[i * 3..i * 3 + 3].copy_from_slice(p);
+    }
+    Some(())
 }
 
 /// Gray image (R=G=B) with a gray profile -> sRGB pixels.

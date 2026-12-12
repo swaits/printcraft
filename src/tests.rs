@@ -205,16 +205,15 @@ fn resample_is_identity_at_scale_one_and_keeps_mean_when_downscaling() {
 }
 
 #[test]
-fn gamut_check_switches_intent() {
+fn gamut_check_reports_clipping() {
     // A tiny printer "gamut": sRGB-primaries profile (so saturated AdobeRGB-ish pixels fall outside).
     let printer = rgb_profile_bytes(REC709, Curve::Srgb).unwrap();
     let inside = Proxy { w: 8, h: 8, data: vec![0.2; 8 * 8 * 3], scale: 1.0, sample: vec![] };
-    assert_eq!(plan(&inside, Some(&printer)).intent, Intent::RelativeColorimetric);
+    assert_eq!(clipped_share(&inside, &printer).unwrap(), 0.0);
     // linear ProPhoto saturated green is far outside sRGB
     let outside = Proxy { w: 8, h: 8, data: [0.0, 0.5, 0.0].repeat(64), scale: 1.0, sample: vec![] };
-    let p = plan(&outside, Some(&printer));
-    assert_eq!(p.intent, Intent::Perceptual, "{p:?}");
-    assert!(plan(&outside, None).driver_color);
+    assert_eq!(clipped_share(&outside, &printer).unwrap(), 1.0);
+    assert!(clipped_share(&outside, b"invalid").is_err());
 }
 
 // ---------------------------------------------------------------- printer profile: intent and soft proof
@@ -253,16 +252,14 @@ fn dark_photo() -> Vec<[u8; 3]> {
 
 #[test]
 fn dark_photo_is_not_called_out_of_gamut_for_being_dark() {
-    let p = plan(&proxy_of(&dark_photo(), REC709, Curve::Srgb), Some(CP1200));
-    assert_eq!(p.intent, Intent::RelativeColorimetric, "{}", p.reason);
+    assert!(clipped_share(&proxy_of(&dark_photo(), REC709, Curve::Srgb), CP1200).unwrap() <= 0.05);
 }
 
 #[test]
-fn colors_the_printer_cannot_show_still_pick_perceptual() {
+fn saturated_primaries_are_reported() {
     // fully saturated Display-P3 primaries and secondaries
     let sat: Vec<[u8; 3]> = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255]].repeat(100);
-    let p = plan(&proxy_of(&sat, P3, Curve::Srgb), Some(CP1200));
-    assert_eq!(p.intent, Intent::Perceptual, "{}", p.reason);
+    assert!(clipped_share(&proxy_of(&sat, P3, Curve::Srgb), CP1200).unwrap() > 0.05);
 }
 
 fn srgb_lab(rgb: &[u8]) -> Vec<lcms2::CIELab> {
@@ -298,8 +295,7 @@ fn xrite_profile_with_its_tinted_black_still_gets_relative_colorimetric() {
         eprintln!("skipped: ICC-Profile165-CP1500.icc is not installed");
         return;
     };
-    let p = plan(&proxy_of(&dark_photo(), REC709, Curve::Srgb), Some(&icc));
-    assert_eq!(p.intent, Intent::RelativeColorimetric, "{}", p.reason);
+    assert!(clipped_share(&proxy_of(&dark_photo(), REC709, Curve::Srgb), &icc).unwrap() <= 0.05);
 }
 
 // ---------------------------------------------------------------- IPP
@@ -1143,7 +1139,7 @@ fn nothing_is_sent_during_the_quiet_period() {
     assert_eq!(log.lock().unwrap().len(), 1, "still nothing sent");
     let mut said = Vec::new();
     cups::confirm_quiet_with(&uri, Duration::from_millis(200), |m| said.push(m));
-    assert_eq!(said, [cups::QUIET_WORDS, "Printed"]);
+    assert_eq!(said, [cups::QUIET_WORDS, cups::QUIET_DONE]);
     let l = log.lock().unwrap();
     assert_eq!(l.iter().map(|x| x.1).collect::<Vec<_>>(), [2, 0x0B], "one Print-Job, then one Get-Printer-Attributes");
     assert!(l[1].0.duration_since(t0) >= quiet, "the status request came only after the quiet period");
@@ -1265,7 +1261,7 @@ mod calibrated_selphy {
     }
 
     fn run(img: (usize, usize), size: &str) -> job::DryRun {
-        job::dry_run(&photo(img.0, img.1), URI, &caps(), &prefs(size), None, None, "t").unwrap()
+        job::dry_run(photo(img.0, img.1), URI, &caps(), &prefs(size), None, None, "t").unwrap()
     }
 
     /// Whole sheet: the photo covers the calibrated card plus the bleed at all four edges, for either photo shape.
@@ -1743,10 +1739,9 @@ fn fine_saturated_detail_is_judged_like_a_flat_field() {
     let stripes: Vec<u16> = (0..w * h).flat_map(|i| if (i % w) % 2 == 0 { [65535u16, 0, 0] } else { [0u16, 65535, 0] }).collect();
     let flat: Vec<u16> = (0..w * h).flat_map(|i| if (i / w) % 2 == 0 { [65535u16, 0, 0] } else { [0u16, 65535, 0] }).collect();
     let mk = |rgb| Image { w, h, rgb, icc: Some(p3.clone()), note: None };
-    let fine = plan(&Proxy::new(&mk(stripes)).unwrap(), Some(CP1200));
-    let coarse = plan(&Proxy::new(&mk(flat)).unwrap(), Some(CP1200));
-    assert_eq!(coarse.intent, Intent::Perceptual, "{}", coarse.reason);
-    assert_eq!(fine.intent, Intent::Perceptual, "fine stripes: {}", fine.reason);
+    for pixels in [stripes, flat] {
+        assert!(clipped_share(&Proxy::new(&mk(pixels)).unwrap(), CP1200).unwrap() > 0.05);
+    }
 }
 
 /// Exif IFD (ColorSpace and/or Interoperability index) and its interop IFD, to be placed at absolute offset `base` of a TIFF.
@@ -1934,6 +1929,144 @@ fn heic_and_avif_transparency_is_composited_on_white() {
         assert!(red[0] > 50000 && red[2] < 20000, "{name} opaque red {red:?}");
         assert!(clear.iter().all(|&v| v > 64000), "{name} transparent area is white, got {clear:?}");
     }
+}
+
+// ---------------------------------------------------------------- transparency on white, in linear light
+
+/// 8-bit PNG of `w`x1 pixels in the given color type (Rgba or GrayscaleAlpha), optionally with a cICP chunk.
+fn png_alpha(px: &[u8], ct: png::ColorType, w: u32, cicp: Option<[u8; 4]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w, 1);
+    enc.set_color(ct);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut wr = enc.write_header().unwrap();
+    wr.write_image_data(px).unwrap();
+    wr.finish().unwrap();
+    match cicp {
+        Some(c) => with_chunk(&out, b"cICP", &c),
+        None => out,
+    }
+}
+
+fn tiff_rgba(px: &[u8], w: u32, premultiplied: bool) -> Vec<u8> {
+    use tiff::encoder::{colortype, TiffEncoder};
+    let mut cur = Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new(&mut cur).unwrap();
+    let mut img = enc.new_image::<colortype::RGBA8>(w, 1).unwrap();
+    img.encoder().write_tag(tiff::tags::Tag::ExtraSamples, &[if premultiplied { 1u16 } else { 2 }][..]).unwrap();
+    img.write_data(px).unwrap();
+    cur.into_inner()
+}
+
+fn heif_rgba(fmt: libheif_rs::CompressionFormat, c: [u8; 4], premultiplied: bool) -> Vec<u8> {
+    use libheif_rs::*;
+    let (w, h) = (16u32, 16u32);
+    let mut img = Image::new(w, h, ColorSpace::Rgb(RgbChroma::Rgba)).unwrap();
+    img.create_plane(Channel::Interleaved, w, h, 32).unwrap();
+    img.set_premultiplied_alpha(premultiplied);
+    let pl = img.planes_mut().interleaved.unwrap();
+    let stride = pl.stride;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            pl.data[y * stride + x * 4..][..4].copy_from_slice(&c);
+        }
+    }
+    let lib = LibHeif::new();
+    let mut ctx = HeifContext::new().unwrap();
+    let mut enc = lib.encoder_for_format(fmt).unwrap();
+    enc.set_quality(EncoderQuality::LossLess).unwrap();
+    ctx.encode_image(&img, &mut enc, None).unwrap();
+    ctx.write_to_bytes().unwrap()
+}
+
+fn code8(v: u16) -> f64 {
+    v as f64 / 257.0
+}
+
+#[test]
+fn half_transparent_black_over_white_is_mixed_in_linear_light() {
+    // 0.502 of black over white leaves 0.498 of the light: sRGB code 187, not the 127 of mixing coded values
+    let near = |v: u16, want: f64, what: &str| assert!((code8(v) - want).abs() < 1.0, "{what}: {} want {want}", code8(v));
+    let png = imgio::decode(&png_alpha(&[0, 0, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0], png::ColorType::Rgba, 3, None)).unwrap();
+    near(png.rgb[0], 187.0, "PNG RGBA");
+    assert_eq!(&png.rgb[3..6], &[10 * 257, 20 * 257, 30 * 257], "opaque pixels untouched");
+    assert_eq!(&png.rgb[6..9], &[65535; 3], "fully clear is paper white");
+    let gray = imgio::decode(&png_alpha(&[0, 128], png::ColorType::GrayscaleAlpha, 1, None)).unwrap();
+    near(gray.rgb[0], 187.0, "PNG gray+alpha");
+    for pre in [false, true] {
+        let t = imgio::decode(&tiff_rgba(&[0, 0, 0, 128], 1, pre)).unwrap();
+        near(t.rgb[0], 187.0, &format!("TIFF premultiplied={pre}"));
+    }
+    // premultiplied red at half cover is stored as 128; unpremultiplied it is full red, the same as straight 255
+    let straight = imgio::decode(&tiff_rgba(&[255, 0, 0, 128], 1, false)).unwrap();
+    let pre = imgio::decode(&tiff_rgba(&[128, 0, 0, 128], 1, true)).unwrap();
+    assert!(straight.rgb.iter().zip(&pre.rgb).all(|(a, b)| (*a as i32 - *b as i32).abs() < 300), "{:?} vs {:?}", straight.rgb, pre.rgb);
+    assert_eq!(straight.rgb[0], 65535);
+    near(straight.rgb[1], 187.0, "red over white: green is half light");
+    use libheif_rs::CompressionFormat::{Av1, Hevc};
+    for (name, fmt) in [("HEIC", Hevc), ("AVIF", Av1)] {
+        let img = imgio::decode(&heif_rgba(fmt, [0, 0, 0, 128], false)).unwrap();
+        let mid = &img.rgb[(8 * 16 + 8) * 3..][..3];
+        mid.iter().for_each(|&v| assert!((code8(v) - 187.0).abs() < 2.0, "{name}: {mid:?}"));
+    }
+}
+
+#[test]
+fn transparency_is_mixed_through_the_photos_own_profile() {
+    // linear transfer (cICP 9/8): half the light is code 0.498, where sRGB would be 0.733
+    let lin = imgio::decode(&png_alpha(&[0, 0, 0, 128], png::ColorType::Rgba, 1, Some([9, 8, 0, 1]))).unwrap();
+    assert!(lin.icc.is_some());
+    assert!((lin.rgb[0] as f64 / 65535.0 - 0.498).abs() < 0.004, "linear profile: {:?}", lin.rgb);
+    // gamma 2.2 (Adobe RGB style, gAMA 1/2.2): 0.498^(1/2.2) = 0.729
+    let g = with_chunk(&png_alpha(&[0, 0, 0, 128], png::ColorType::Rgba, 1, None), b"gAMA", &45455u32.to_be_bytes());
+    let g = imgio::decode(&g).unwrap();
+    assert!((g.rgb[0] as f64 / 65535.0 - 0.498f64.powf(1.0 / 2.2)).abs() < 0.003, "gamma 2.2: {:?}", g.rgb);
+}
+
+#[test]
+fn color_code_points_are_named_right_and_unknown_ones_are_not_guessed() {
+    use crate::source::{cicp, Cicp};
+    assert_eq!(cicp(1, 13), Ok(Cicp::Srgb));
+    assert!(matches!(cicp(1, 1), Ok(Cicp::Profile(_, "BT.709"))));
+    assert!(matches!(cicp(12, 13), Ok(Cicp::Profile(_, "Display P3"))));
+    assert!(matches!(cicp(9, 14), Ok(Cicp::Profile(_, "BT.2020"))));
+    for (p, t) in [(2, 2), (22, 13), (5, 13), (12, 2), (12, 99), (1, 0)] {
+        assert_eq!(cicp(p, t), Ok(Cicp::Unknown), "({p}, {t})");
+    }
+    // PNG: a cICP we cannot read leaves the iCCP profile in charge
+    let adobe = adobe_icc();
+    let base = png_bytes(&pattern(8, 8), 8, 8, Some(&adobe));
+    assert_eq!(imgio::decode(&with_chunk(&base, b"cICP", &[22, 13, 0, 1])).unwrap().icc.as_deref(), Some(&adobe[..]));
+    // HEIC: BT.709 primaries with the BT.709 curve are labelled BT.709, never Display P3
+    use libheif_rs::*;
+    // the nclx box is written as Display P3 (12, 13) and its code points are then patched in the file
+    let heif = |p: u16, t: u16| {
+        let mut img = Image::new(16, 16, ColorSpace::Rgb(RgbChroma::Rgb)).unwrap();
+        img.create_plane(Channel::Interleaved, 16, 16, 24).unwrap();
+        let mut n = ColorProfileNCLX::new().unwrap();
+        n.set_color_primaries(ColorPrimaries::SMPTE_EG_432_1);
+        img.set_color_profile_nclx(&n).unwrap();
+        let lib = LibHeif::new();
+        let mut ctx = HeifContext::new().unwrap();
+        let mut enc = lib.encoder_for_format(CompressionFormat::Hevc).unwrap();
+        enc.set_quality(EncoderQuality::LossLess).unwrap();
+        ctx.encode_image(&img, &mut enc, Some(EncodingOptions::default())).unwrap();
+        let mut d = ctx.write_to_bytes().unwrap();
+        let at = d.windows(4).position(|w| w == b"nclx").expect("nclx box") + 4;
+        assert_eq!(&d[at..at + 4], &[0, 12, 0, 13]);
+        d[at..at + 2].copy_from_slice(&p.to_be_bytes());
+        d[at + 2..at + 4].copy_from_slice(&t.to_be_bytes());
+        imgio::decode(&d).unwrap()
+    };
+    let bt709 = heif(1, 1);
+    assert!(bt709.icc.is_some() && bt709.note.as_deref() == Some("Photo: BT.709 (from the file's color code)"), "{:?}", bt709.note);
+    // (libheif itself drops an nclx box with out-of-range values, so only defined-but-unsupported ones reach us)
+    for (p, t) in [(10, 13), (22, 13), (12, 17), (12, 2)] {
+        let odd = heif(p, t);
+        assert!(odd.icc.is_none() && odd.note.as_deref().is_some_and(|n| n.contains("not supported")), "({p}, {t}): {:?}", odd.note);
+    }
+    let unspecified = heif(2, 2);
+    assert!(unspecified.icc.is_none() && unspecified.note.is_none(), "no color information is plain sRGB");
 }
 
 // ---------------------------------------------------------------- Wayland DnD & file pickers
@@ -2317,7 +2450,7 @@ fn wayland_dnd_in_process_mock_server_delivers_drop_without_races_or_fd_leaks() 
         let mut data_device_id = 0u32;
         let mut next_server_id = 0xFF00_0000u32;
         let mut sent_scenario = false;
-        let mut stage = 0usize; // 0..50 drop cycles
+        let mut stage = 0usize; // 50 valid drops and one unusable URI
         let mut active_offer_id = 0u32;
         let mut pending_payload = String::new();
 
@@ -2449,10 +2582,10 @@ fn wayland_dnd_in_process_mock_server_delivers_drop_without_races_or_fd_leaks() 
                     destroys_srv.fetch_add(1, Ordering::Relaxed);
                     if obj == active_offer_id {
                         stage += 1;
-                        if stage < 50 {
+                        if stage < 51 {
                             active_offer_id = next_server_id;
                             next_server_id += 1;
-                            pending_payload = format!("file:///tmp/batch_{stage:02}%20photo.JPG\r\n");
+                            pending_payload = if stage == 25 { "file://remote/not-local.JPG\r\n".into() } else { format!("file:///tmp/batch_{stage:02}%20photo.JPG\r\n") };
                             send_offer_enter(&server_sock, data_device_id, active_offer_id, target_surface_id, 100 + stage as u32, true);
                         }
                     }
@@ -2552,12 +2685,121 @@ fn wayland_dnd_in_process_mock_server_delivers_drop_without_races_or_fd_leaks() 
 
     assert_eq!(received.len(), 50, "expected 50 drops delivered via mock Wayland server, got {}", received.len());
     assert_eq!(received[0], PathBuf::from("/home/swaits/Pictures/River's Traditions Presentation/ACBF144E-BBEF-439F-9970-9F527CE4C5D9.JPG"));
-    assert_eq!(received[49], PathBuf::from("/tmp/batch_49 photo.JPG"));
+    assert_eq!(received[49], PathBuf::from("/tmp/batch_50 photo.JPG"));
     assert!(repaints.load(Ordering::Relaxed) >= 50, "expected repaint callback on every drop");
-    assert_eq!(finishes.load(Ordering::Relaxed), 50, "every accepted v3 drop must call wl_data_offer.finish");
-    assert!(destroys.load(Ordering::Relaxed) >= 85, "all 25 selection + 10 other-surface + 50 drop offers must be destroyed");
+    assert_eq!(finishes.load(Ordering::Relaxed), 50, "only a delivered v3 drop must call wl_data_offer.finish");
+    assert!(destroys.load(Ordering::Relaxed) >= 86, "all 25 selection + 10 other-surface + 51 drop offers must be destroyed");
 
     // 50 drops allocate 150 pipe FDs (+2 wake pipe FDs); even a 1-FD/drop leak adds >=50 FDs.
     let pipes_after = open_pipe_fd_count();
     assert!(pipes_after <= pipes_before + 6, "pipe FD leak detected across 50 drops: before={pipes_before}, after={pipes_after}");
+}
+
+#[test]
+fn printer_profile_must_also_support_proofing() {
+    let mut bytes = CP1200.to_vec();
+    for i in 0..u32::from_be_bytes(bytes[128..132].try_into().unwrap()) as usize {
+        let at = 132 + 12 * i;
+        if &bytes[at..at+3] == b"A2B" { bytes[at] = b'X'; }
+    }
+    assert!(usable_destination(&bytes));
+    assert!(crate::profiles::validate(&bytes).is_err());
+}
+
+#[test]
+fn hidden_green_does_not_switch_intent() {
+    let mut media = crate::canvas::caps_from_ppd(&String::from_utf8_lossy(include_bytes!("../tests/fixtures/canon_selphy_cp1500_gutenprint.ppd"))).unwrap().media.remove(0);
+    let mut previous = None;
+    for n in [5, 6] {
+        let img = Image { w: 100, h: 100, rgb: (0..10000).flat_map(|i| if i % 100 < n { [0,65535,0] } else { [32*257;3] }).collect(), icc: None, note: None };
+        let plan = Plan::new(img.into(), &media, Some(CP1200.to_vec()), false).unwrap();
+        assert_eq!(plan.intent, Intent::RelativeColorimetric);
+        let mut lay = identity_layout(50, 50);
+        lay.src.x = 25.0;
+        lay.src.y = 25.0;
+        let crop = proof_crop(&Proxy::new(&plan.image).unwrap(), &plan.image, 0, &lay, true);
+        assert_eq!(clipped_share(&crop, CP1200).unwrap(), 0.0);
+        let proof = proof_display(&crop, None, CP1200, plan.intent, false).unwrap();
+        assert_eq!(proof.paper, None);
+        let paper = proof_display(&crop, None, CP1200, plan.intent, true).unwrap();
+        assert!(paper.paper.is_some());
+        let bytes = render_page(&plan.image, &lay, plan.printer.as_deref(), plan.intent).unwrap();
+        let back: Transform<[u8;3], [u8;3]> = Transform::new(&Profile::new_icc(CP1200).unwrap(), PixelFormat::RGB_8, &Profile::new_srgb(), PixelFormat::RGB_8, Intent::RelativeColorimetric).unwrap();
+        let mut expected = vec![[0;3]; 2500];
+        back.transform_pixels(bytes.as_chunks::<3>().0, &mut expected);
+        assert!(proof.rgba.chunks_exact(4).zip(expected).all(|(p,q)| p[..3] == q));
+        if let Some(old) = previous.replace(bytes.clone()) { assert_eq!(bytes, old); }
+        assert_eq!(Plan::new(plan.image.clone(), &media, Some(CP1200.to_vec()), true).unwrap().intent, Intent::Perceptual);
+        media.raw_color_option = false;
+        assert!(Plan::new(plan.image.clone(), &media, Some(CP1200.to_vec()), false).is_err());
+        media.raw_color_option = true;
+    }
+}
+fn media_col(w: i32, h: i32, src: &str, ty: &str) -> ipp::value::IppValue {
+    use ipp::value::IppValue;
+    let k = |s: &str| s.parse().unwrap();
+    let mut size = std::collections::BTreeMap::new();
+    size.insert(k("x-dimension"), IppValue::new_integer(w));
+    size.insert(k("y-dimension"), IppValue::new_integer(h));
+    let mut m = std::collections::BTreeMap::new();
+    m.insert(k("media-size"), IppValue::Collection(size));
+    m.insert(k("media-source"), IppValue::new_keyword(src).unwrap());
+    m.insert(k("media-type"), IppValue::new_keyword(ty).unwrap());
+    IppValue::Collection(m)
+}
+
+fn caps_with(db: Vec<ipp::value::IppValue>, ready: Vec<ipp::value::IppValue>) -> cups::Caps {
+    use ipp::{attribute::*, model::DelimiterTag, value::IppValue};
+    let mut a = IppAttributes::new();
+    a.add(DelimiterTag::PrinterAttributes, IppAttribute::with_name("media-col-database", IppValue::Array(db)).unwrap());
+    if !ready.is_empty() {
+        a.add(DelimiterTag::PrinterAttributes, IppAttribute::with_name("media-col-ready", IppValue::Array(ready)).unwrap());
+    }
+    cups::parse_caps(&a)
+}
+
+/// Same size listed with different sources and types: one size in the dropdown, and its source and type always come
+/// from one record (the loaded one when it matches), never a mix of two.
+#[test]
+fn same_size_records_are_never_merged_into_a_hybrid() {
+    let db = || vec![media_col(10160, 15240, "main", "stationery"), media_col(10160, 15240, "photo", "photographic-glossy"), media_col(10160, 15240, "main", "photographic-matte"), media_col(21000, 29700, "main", "stationery")];
+    let st = |c: &cups::Caps, i: usize| (c.media[i].source.clone().unwrap(), c.media[i].media_type.clone().unwrap());
+    // nothing loaded: the first record, intact
+    let c = caps_with(db(), vec![]);
+    assert_eq!(c.media.len(), 2, "size dedup kept");
+    assert_eq!(st(&c, 0), ("main".into(), "stationery".into()));
+    for (rs, rt, want) in [("photo", "photographic-glossy", ("photo", "photographic-glossy")), ("main", "photographic-matte", ("main", "photographic-matte")), ("main", "stationery", ("main", "stationery")), ("rear", "photographic-matte", ("main", "photographic-matte"))] {
+        let c = caps_with(db(), vec![media_col(10160, 15240, rs, rt)]);
+        assert_eq!((c.ready, c.ready_type.as_deref(), c.ready_source.as_deref()), (Some((10160, 15240)), Some(rt), Some(rs)), "ready size, type and source from one record");
+        assert_eq!(st(&c, 0), (want.0.into(), want.1.into()), "loaded {rs}/{rt}");
+        assert_eq!(st(&c, 1), ("main".into(), "stationery".into()), "other size untouched");
+    }
+    // loaded paper of another size leaves 4x6 on its first record
+    let c = caps_with(db(), vec![media_col(21000, 29700, "main", "stationery")]);
+    assert_eq!(st(&c, 0), ("main".into(), "stationery".into()));
+    // a loaded type no record of the size offers: first record, never the loaded type grafted on
+    let c = caps_with(db(), vec![media_col(10160, 15240, "photo", "labels")]);
+    assert_eq!(st(&c, 0), ("main".into(), "stationery".into()));
+}
+
+#[test]
+fn raw_color_needs_every_value_in_the_ppd() {
+    let ppd = String::from_utf8_lossy(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/canon_selphy_cp1500_gutenprint.ppd")).unwrap()).into_owned();
+    assert!(crate::canvas::has_raw_color_options(&ppd));
+    for gone in ["*StpColorCorrection Raw/Raw: \"\"", "*StpLegacyDyesubGamma False/No: \"\"", "*ColorModel RGB/RGB Color:"] {
+        let cut: String = ppd.lines().filter(|l| !l.starts_with(gone)).map(|l| format!("{l}\n")).collect();
+        assert_ne!(cut.len(), ppd.len(), "{gone} present in fixture");
+        assert!(!crate::canvas::has_raw_color_options(&cut), "without {gone}");
+    }
+}
+
+#[test]
+fn substituted_job_attributes_are_named() {
+    use ipp::{attribute::*, model::*, value::IppValue};
+    let sent = vec![IppAttribute::with_name("media", IppValue::new_keyword("na_index-4x6_4x6in").unwrap()).unwrap(), IppAttribute::with_name("copies", IppValue::new_integer(1)).unwrap()];
+    let mut r = ipp::request::IppRequestResponse::new_response(IppVersion::v1_1(), StatusCode::SuccessfulOkIgnoredOrSubstitutedAttributes, 1).unwrap();
+    r.attributes_mut().add(DelimiterTag::UnsupportedAttributes, IppAttribute::with_name("media", IppValue::new_keyword("iso_a4_210x297mm").unwrap()).unwrap());
+    assert_eq!(cups::substituted(&r, &sent), ["media"]);
+    let ok = ipp::request::IppRequestResponse::new_response(IppVersion::v1_1(), StatusCode::SuccessfulOk, 1).unwrap();
+    assert!(cups::substituted(&ok, &sent).is_empty());
 }

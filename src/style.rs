@@ -220,23 +220,6 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, items: &[(T, &
     changed
 }
 
-/// A 34 x 20 switch; on is light grey with a dark knob.
-pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
-    let (rect, mut r) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::click());
-    if r.clicked() {
-        *on = !*on;
-        r.mark_changed();
-    }
-    let t = ui.ctx().animate_bool_responsive(r.id, *on);
-    let (track, knob) = if *on { (ON, ON_FG) } else { (TRACK, KNOB_OFF) };
-    let a = if ui.is_enabled() { 1.0 } else { 0.4 };
-    let p = ui.painter();
-    p.rect_filled(rect, 10, track.gamma_multiply(a));
-    let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
-    p.circle_filled(Pos2::new(x, rect.center().y), 8.0, knob.gamma_multiply(a));
-    r
-}
-
 /// A 16 px check box with its text.
 pub fn checkbox(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
     let g = ui.painter().layout_no_wrap(text.into(), body(13.0), FG);

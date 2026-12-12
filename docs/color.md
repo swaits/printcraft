@@ -19,23 +19,32 @@ How PrintCraft turns a photo's colors into what comes out of the printer.
 2. **LittleCMS** (statically linked) converts to a linear wide-gamut working
    space in floating point; the image is resampled there (Lanczos3) to the
    print pixel size (paper size × printer resolution).
-3. **Printer profile or sRGB.** With a profile: relative colorimetric with
-   black point compensation, unless more than 5 % of pixels hold colors the
-   printer cannot show (each measured with CIEDE2000 after the same black
-   point compensation), then perceptual. The sidebar says so in plain words
-   ("All colors fit this printer."); hovering shows the exact intent and
-   percentage. Without a profile: converted to sRGB and sent unchanged (the
-   driver passes it through).
-4. **Quantized to 8 bit only at the very end**, with error-diffusion dithering,
-   and sent as sRGB — what IPP Everywhere printers expect.
-5. **Soft proof** previews source → printer profile (the intent the print will
-   use) → display, the last step relative colorimetric without black point
-   compensation, so paper white shows as screen white (display profile from
-   `~/.config/printcraft/display.icc` if present, otherwise sRGB).
-6. **Gutenprint queues** (such as the Canon SELPHY) get
-   `StpColorCorrection=Raw` and `StpLegacyDyesubGamma=False` with every job,
-   with or without a profile, so the driver passes the pixels through and
-   PrintCraft alone manages color.
+3. **Choose how to print.** With a printer profile, **Relative** uses relative
+   colorimetric rendering with black point compensation. This is the default.
+   **Perceptual** lets the profile redistribute tones and colors across the
+   photo. The choice is saved per printer. Cropping away a bright background
+   cannot switch the intent. The gamut estimate applies to the crop and
+   uses relative rendering with black point compensation. It counts sampled
+   colors with a CIEDE2000 difference above 6 after a round trip through
+   the profile. It is advisory only.
+4. **Final conversion.** PrintCraft converts to printer RGB, or to standard
+   sRGB if no printer profile is selected. It quantizes to 8 bits with
+   error diffusion. PWG and URF carry an sRGB declaration. Only queues with
+   the required bypass controls can receive preconverted printer RGB.
+5. **Soft proof.** **Off** shows the photo. **On** simulates printer black
+   and maps paper white to screen white. **Paper** uses absolute colorimetry
+   to simulate the profile's paper white too. Both previews use the print
+   crop, the same output profile, intent and quantizer, then convert device
+   bytes to the display without a second black point correction. The preview
+   works on a smaller image, so individual pixels and fine detail can differ.
+   Changing proof mode never changes the print.
+6. **Driver settings.** The SELPHY Gutenprint queue must offer
+   `ColorModel=RGB`, `StpColorCorrection=Raw` and
+   `StpLegacyDyesubGamma=False`. PrintCraft requests all three even when
+   sending standard sRGB to that queue. If the bypass cannot be established,
+   choose **None (standard sRGB)** to let the device handle sRGB. A missing
+   or invalid saved profile blocks printing until you choose a replacement
+   or explicitly select standard sRGB.
 7. A profile whose name carries a different printer model than the queue's
    gets a one-line warning ("Made for a CP1200: colors may be off.") under the
    Profile control. It is not blocked.
@@ -48,9 +57,9 @@ it. HDR (PQ/HLG) photos are refused with a plain message.
 
 ## Printer profiles
 
-Printer profiles must be RGB output profiles (with PCS-to-device tables)
+Printer profiles must be RGB output profiles usable in both directions
 describing the RGB you send to the printer. Choose one in the Profile control
-by its own name (its ICC description), or "None (printer's own color)".
+by its own name (its ICC description), or "None (standard sRGB)".
 **Add profile…** checks a `.icc`/`.icm` file (it must be an RGB printer
 profile; otherwise a plain message says why) and copies it to
 `~/.local/share/printcraft/profiles/`. The choice is remembered per printer
@@ -64,9 +73,21 @@ are added together, shown as one profile, and the member made for the photo's
 color space is used (otherwise the smallest space containing the photo's
 gamut, else the one overlapping it most).
 
+## Display and measurement
+
+The sidebar identifies the display conversion. A usable RGB monitor profile
+at `~/.config/printcraft/display.icc` overrides automatic selection. A broken
+override falls back to sRGB with a notice. Under Hyprland, PrintCraft sends
+sRGB to the compositor. Elsewhere it tries colord and the X11 monitor
+profile before falling back to sRGB.
+
+A proof predicts what the profile describes. The printer, paper, ribbon
+and driver settings must match the conditions used to make that profile.
+Checking physical accuracy requires measuring a reference print with a
+spectrophotometer. The ruler calibration adjusts position and bleed only.
+
 ## Limits
 
 - 16-bit gray JPEG (lossless/12-bit) is decoded but untested.
 - CMYK TIFF is not supported; HDR (PQ/HLG) photos are refused.
-- Printing to a CUPS queue (rather than straight to the printer) is
-  implemented but has only been tested against CUPS's `ippeveprinter`.
+- The SELPHY spool tests verify the local filter output before the physical printer.

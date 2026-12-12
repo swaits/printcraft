@@ -35,6 +35,10 @@ fn have_filter() -> bool {
 
 /// Spool bytes `cupsfilter` makes for this document.
 fn spool(doc: &[u8], ext: &str, opts: &[&str]) -> Vec<u8> {
+    spool_with(PPD, doc, ext, opts)
+}
+
+fn spool_with(ppd: &str, doc: &[u8], ext: &str, opts: &[&str]) -> Vec<u8> {
     // one folder per call: tests run in parallel threads of one process
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -43,7 +47,7 @@ fn spool(doc: &[u8], ext: &str, opts: &[&str]) -> Vec<u8> {
     let f = dir.join(format!("page.{ext}"));
     std::fs::write(&f, doc).unwrap();
     let mut c = Command::new("cupsfilter");
-    c.args(["-p", PPD, "-m", "printer/foo", "-e"]);
+    c.args(["-p", ppd, "-m", "printer/foo", "-e"]);
     for o in opts {
         c.args(["-o", o]);
     }
@@ -99,18 +103,35 @@ fn job_options() -> Vec<String> {
     let media = &caps.media[0];
     let job = printcraft::cups::Job { printer_uri: "http://localhost:631/printers/Canon_SELPHY_CP1500", caps: &caps, media, borderless: true, copies: 1, dpi: 300, format: "image/pwg-raster", data: vec![], name: "t" };
     let attrs = printcraft::cups::job_attributes(&job).unwrap();
-    attrs.iter().filter(|a| a.name().starts_with("Stp")).map(|a| format!("{}={}", a.name(), a.value())).collect()
+    attrs.iter().filter(|a| a.name().starts_with("Stp") || a.name().as_str() == "ColorModel").map(|a| format!("{}={}", a.name(), a.value())).collect()
 }
 
 /// With the options PrintCraft sends, the driver's output is the page's pixels inverted (planes = 255 - RGB): it adds no curve of its own.
 #[test]
 fn driver_passes_pixels_through_with_the_options_printcraft_sends() {
+    passes_through(PPD);
+}
+
+/// A queue whose default color model is grayscale still gets all three channels, untouched.
+#[test]
+fn grayscale_default_queue_still_gets_full_color() {
+    let ppd = String::from_utf8_lossy(&std::fs::read(PPD).unwrap()).into_owned();
+    assert!(ppd.contains("*DefaultColorModel: RGB"));
+    let dir = std::env::temp_dir().join(format!("pc-gp-gray-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gray = dir.join("gray.ppd");
+    std::fs::write(&gray, ppd.replace("*DefaultColorModel: RGB", "*DefaultColorModel: Gray")).unwrap();
+    passes_through(gray.to_str().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn passes_through(ppd: &str) {
     if !have_filter() {
         eprintln!("skipped: cupsfilter or the Gutenprint filter is not installed");
         return;
     }
     let opts = job_options();
-    for want in ["StpBorderless=True", "StpColorCorrection=Raw", "StpLegacyDyesubGamma=False"] {
+    for want in ["StpBorderless=True", "StpColorCorrection=Raw", "StpLegacyDyesubGamma=False", "ColorModel=RGB"] {
         assert!(opts.iter().any(|o| o == want), "{opts:?} lacks {want}");
     }
     let mut page = vec![0u8; W * H * 3];
@@ -122,8 +143,8 @@ fn driver_passes_pixels_through_with_the_options_printcraft_sends() {
     let doc = printcraft::raster::pwg_raster(&page, W, H, 300, (300, 449), "Postcard", "photographic");
     let mut all: Vec<&str> = opts.iter().map(String::as_str).collect();
     all.extend(["PageSize=Postcard", "print-scaling=none"]);
-    let s = spool(&doc, "pwg", &all);
-    assert_eq!(s.len(), 32 + 3 * W * H);
+    let s = spool_with(ppd, &doc, "pwg", &all);
+    assert_eq!(s.len(), 32 + 3 * W * H, "three full planes");
     let mut worst = 0i32;
     for i in 0..W * H {
         for c in 0..3 {

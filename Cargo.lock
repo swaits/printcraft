@@ -2136,6 +2136,7 @@ dependencies = [
  "raw-window-handle",
  "rayon",
  "rfd",
+ "rustix 1.1.6",
  "serde",
  "tiff",
  "toml",

@@ -112,65 +112,36 @@ pub fn read_uri_list_from_fd(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>, ReadError> {
-    use std::io;
-    use std::os::unix::io::AsRawFd;
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use rustix::io::{read, Errno};
     use std::time::Instant;
 
     let deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-
+    let mut fds = [
+        PollFd::from_borrowed_fd(read_fd, PollFlags::IN),
+        PollFd::from_borrowed_fd(wake_fd.unwrap_or(read_fd), PollFlags::IN),
+    ];
+    let count = if wake_fd.is_some() { 2 } else { 1 };
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
-        let mut pfds = [
-            libc::pollfd { fd: read_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: wake_fd.map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 },
-        ];
-        let nfds = if wake_fd.is_some() { 2 } else { 1 };
-        // SAFETY: `pfds` points to `nfds` valid `pollfd` entries.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(ReadError::Io(err));
+        let remaining = deadline.checked_duration_since(Instant::now()).ok_or(ReadError::Timeout)?;
+        let wait = Timespec::try_from(remaining).map_err(|_| ReadError::Timeout)?;
+        match poll(&mut fds[..count], Some(&wait)) {
+            Ok(0) => return Err(ReadError::Timeout),
+            Err(Errno::INTR) => continue,
+            Err(e) => return Err(ReadError::Io(e.into())),
+            Ok(_) => {}
         }
-        if rc == 0 {
-            return Err(ReadError::Timeout);
-        }
-        if wake_fd.is_some() && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+        if !fds[1].revents().is_empty() {
             return Err(ReadError::Interrupted);
         }
-        if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
-            loop {
-                // SAFETY: `chunk` is a valid writable buffer of `chunk.len()` bytes.
-                let n = unsafe { libc::read(read_fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
-                if n > 0 {
-                    let n = n as usize;
-                    if buf.len().saturating_add(n) > max_bytes {
-                        return Err(ReadError::TooLarge);
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                } else if n == 0 {
-                    return Ok(buf);
-                } else {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    if err.kind() == io::ErrorKind::WouldBlock {
-                        if (pfds[0].revents & libc::POLLHUP) != 0 {
-                            return Ok(buf);
-                        }
-                        break;
-                    }
-                    return Err(ReadError::Io(err));
-                }
-            }
-        } else if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-            return Err(ReadError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "pipe read error")));
+        match read(read_fd, &mut chunk) {
+            Ok(0) => return Ok(buf),
+            Ok(n) if buf.len().saturating_add(n) > max_bytes => return Err(ReadError::TooLarge),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(Errno::INTR | Errno::AGAIN) => continue,
+            Err(e) => return Err(ReadError::Io(e.into())),
         }
     }
 }
@@ -264,7 +235,8 @@ mod linux {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::io;
-    use std::os::unix::io::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::io::{AsFd, OwnedFd};
+    use rustix::event::{poll, PollFd, PollFlags};
     use std::path::PathBuf;
     use std::sync::mpsc::{self, Sender};
     use std::time::Duration;
@@ -278,46 +250,25 @@ mod linux {
     const DROP_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
     pub(super) struct Worker {
-        wake_tx: Option<OwnedFd>,
-        join: Option<std::thread::JoinHandle<()>>,
+        wake_tx: OwnedFd,
+        join: std::thread::JoinHandle<()>,
     }
 
     impl Worker {
-        pub(super) fn stop(mut self) {
-            if let Some(tx) = self.wake_tx.take() {
-                let byte = [1u8];
-                // SAFETY: `tx` is a valid open pipe write fd and `byte` is a 1-byte buffer.
-                let _ = unsafe { libc::write(tx.as_raw_fd(), byte.as_ptr().cast(), 1) };
-                drop(tx);
-            }
-            if let Some(j) = self.join.take() {
-                let _ = j.join();
-            }
+        pub(super) fn stop(self) {
+            // Closing the only writer wakes both the display poll and a stalled drop.
+            drop(self.wake_tx);
+            let _ = self.join.join();
         }
     }
 
-    /// Creates a `CLOEXEC` pipe; sets `O_NONBLOCK` only on the read end so external drag sources
-    /// receive a normal blocking write end.
-    fn make_pipe(nonblock_read: bool) -> io::Result<(OwnedFd, OwnedFd)> {
-        let mut fds = [0i32; 2];
-        // SAFETY: `fds` is a valid 2-element `i32` array.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `pipe2` succeeded and returned two freshly created owned file descriptors.
-        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        if nonblock_read {
-            // SAFETY: `read_fd` is a valid open file descriptor.
-            let flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL) };
-            if flags < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok((read_fd, write_fd))
+    fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+        use rustix::pipe::{pipe_with, PipeFlags};
+        let (r, w) = pipe_with(PipeFlags::CLOEXEC)?;
+        // Only the receiver is nonblocking. The file manager gets a normal writer.
+        fcntl_setfl(&r, fcntl_getfl(&r)? | OFlags::NONBLOCK)?;
+        Ok((r, w))
     }
 
     pub(super) fn try_start(cc: &eframe::CreationContext<'_>) -> WaylandDnd {
@@ -340,18 +291,20 @@ mod linux {
         if display_ptr.is_null() || surface_ptr.is_null() {
             return WaylandDnd::empty();
         }
-        let Ok((wake_rx, wake_tx)) = make_pipe(true) else {
+        let Ok((wake_rx, wake_tx)) = make_pipe() else {
             return WaylandDnd::empty();
         };
         let (drop_tx, drop_rx) = mpsc::channel();
-        let display_addr = display_ptr as usize;
+        // SAFETY: the caller keeps the display alive through stop(). This backend
+        // owns a private event queue and never disconnects the borrowed display.
+        let backend = unsafe { Backend::from_foreign_display(display_ptr.cast()) };
         let surface_addr = surface_ptr as usize;
         let Ok(join) = std::thread::Builder::new().name("wayland-dnd".into()).spawn(move || {
-            run_dnd_thread(display_addr, surface_addr, wake_rx, drop_tx, on_drop);
+            run_dnd_thread(backend, surface_addr, wake_rx, drop_tx, on_drop);
         }) else {
             return WaylandDnd::empty();
         };
-        WaylandDnd { rx: Some(drop_rx), worker: Some(Worker { wake_tx: Some(wake_tx), join: Some(join) }) }
+        WaylandDnd { rx: Some(drop_rx), worker: Some(Worker { wake_tx, join }) }
     }
 
     struct OfferState {
@@ -486,21 +439,8 @@ mod linux {
         }
     }
 
-    impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for DndState {
-        fn event(
-            _: &mut Self,
-            _: &wl_data_device_manager::WlDataDeviceManager,
-            _: wl_data_device_manager::Event,
-            _: &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
-
-    impl Dispatch<wl_seat::WlSeat, ()> for DndState {
-        fn event(_: &mut Self, _: &wl_seat::WlSeat, _: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-    }
+    wayland_client::delegate_noop!(DndState: ignore wl_data_device_manager::WlDataDeviceManager);
+    wayland_client::delegate_noop!(DndState: ignore wl_seat::WlSeat);
 
     impl Dispatch<wl_data_offer::WlDataOffer, ()> for DndState {
         fn event(
@@ -575,11 +515,11 @@ mod linux {
                 }
                 wl_data_device::Event::Motion { .. } => {
                     if let Some(active) = state.devices.get_mut(&seat_name).and_then(|d| d.active_dnd.as_mut())
-                        && active.on_target
+                        && !active.accepted && active.on_target
                         && active.offer.has_uri_list
                     {
                         active.offer.proxy.accept(active.serial, Some(MIME_URI_LIST.to_owned()));
-                        if !active.accepted && active.offer.proxy.version() >= 3 {
+                        if active.offer.proxy.version() >= 3 {
                             active.offer.proxy.set_actions(DndAction::Copy, DndAction::Copy);
                         }
                         active.accepted = true;
@@ -595,7 +535,7 @@ mod linux {
                         return;
                     };
                     if active.on_target && active.accepted && active.offer.has_uri_list {
-                        let data = match make_pipe(true) {
+                        let data = match make_pipe() {
                             Ok((read_fd, write_fd)) => {
                                 active.offer.proxy.receive(MIME_URI_LIST.to_owned(), write_fd.as_fd());
                                 let _ = conn.flush();
@@ -615,22 +555,18 @@ mod linux {
                             }
                             Err(_) => None,
                         };
-                        // Per Wayland v3 spec, `finish` is only legal when a MIME type was accepted
-                        // AND the compositor selected a concrete DnD action.
-                        if active.offer.proxy.version() >= 3 && active.offer.selected_action.contains(DndAction::Copy) {
-                            active.offer.proxy.finish();
-                        }
-                        active.offer.proxy.destroy();
-                        let _ = conn.flush();
-                        if let Some(bytes) = data
-                            && let Some(path) = parse_uri_list(&bytes).into_iter().next()
-                        {
+                        // A failed read or an unusable URI is not a successful transfer.
+                        if let Some(path) = data.and_then(|bytes| parse_uri_list(&bytes).into_iter().next()) {
                             if state.drop_tx.send(path).is_err() {
                                 state.shutdown = true;
                             } else {
+                                if active.offer.proxy.version() >= 3 && active.offer.selected_action == DndAction::Copy {
+                                    active.offer.proxy.finish();
+                                }
                                 (state.on_drop)();
                             }
                         }
+                        active.offer.proxy.destroy();
                     } else {
                         active.offer.proxy.destroy();
                         let _ = conn.flush();
@@ -654,15 +590,12 @@ mod linux {
     }
 
     fn run_dnd_thread(
-        display_addr: usize,
+        backend: Backend,
         surface_addr: usize,
         wake_rx: OwnedFd,
         drop_tx: Sender<PathBuf>,
         on_drop: Box<dyn Fn() + Send + Sync>,
     ) {
-        // SAFETY: `WaylandDnd::stop()` joins this thread before `wl_display` is destroyed.
-        // `from_foreign_display` creates a private `wl_event_queue` and does not disconnect on drop.
-        let backend = unsafe { Backend::from_foreign_display(display_addr as *mut _) };
         let conn = Connection::from_backend(backend);
         let mut eq = conn.new_event_queue::<DndState>();
         let qh = eq.handle();
@@ -692,39 +625,22 @@ mod linux {
             let Some(guard) = eq.prepare_read() else {
                 continue;
             };
-            let mut pfds = [
-                libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: state.wake_rx.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            let mut fds = [
+                PollFd::from_borrowed_fd(guard.connection_fd(), PollFlags::IN),
+                PollFd::new(&state.wake_rx, PollFlags::IN),
             ];
-            // SAFETY: `pfds` holds 2 valid `pollfd` structs.
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                drop(guard);
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
+            match poll(&mut fds, None) {
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+                Ok(_) => {}
+            }
+            if !fds[1].revents().is_empty() || !fds[0].revents().contains(PollFlags::IN) {
                 break;
             }
-            if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                drop(guard);
-                break;
-            }
-            if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-                drop(guard);
-                break;
-            }
-            if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
-                match guard.read() {
-                    Ok(_) => {}
-                    Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => break,
-                }
-                if eq.dispatch_pending(&mut state).is_err() {
-                    break;
-                }
-            } else {
-                drop(guard);
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
             }
         }
 

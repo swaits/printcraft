@@ -3,7 +3,7 @@
 
 use crate::imgio::Image;
 use crate::source;
-use libheif_rs::{color_profile_types, ColorProfile, ColorPrimaries, ColorSpace, HeifContext, LibHeif, RgbChroma};
+use libheif_rs::{color_profile_types, ColorProfile, ColorSpace, HeifContext, LibHeif, RgbChroma};
 
 /// ISO base media file with a HEIF/AVIF brand: `....ftyp<brand>`.
 pub fn sniff(d: &[u8]) -> bool {
@@ -21,10 +21,16 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
     if icc.is_none()
         && let Some(n) = handle.color_profile_nclx()
     {
-        let (p, t) = (n.color_primaries(), n.transfer_characteristics());
-        icc = source::cicp_profile(p as u8, t as u8)?;
-        if icc.is_some() {
-            note = Some(format!("Photo: {} (from the file's color code)", if p == ColorPrimaries::ITU_R_BT_2020_2_and_2100_0 { "BT.2020" } else { "Display P3" }));
+        let (p, t) = (n.color_primaries() as u8, n.transfer_characteristics() as u8);
+        match source::cicp(p, t)? {
+            source::Cicp::Srgb => {}
+            source::Cicp::Profile(prof, name) => {
+                icc = Some(prof);
+                note = Some(format!("Photo: {name} (from the file's color code)"));
+            }
+            // 2 = unspecified: no color information at all, so sRGB as for an untagged photo
+            source::Cicp::Unknown if (p, t) == (2, 2) => {}
+            source::Cicp::Unknown => note = Some("Photo: its color code is not supported; treating it as standard sRGB".into()),
         }
     }
 
@@ -43,6 +49,7 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
     let max = (1u32 << bits.min(16)) - 1;
     let ch = if alpha { 4 } else { 3 };
     let mut rgb = Vec::with_capacity(w * h * 3);
+    let mut a = Vec::with_capacity(if alpha { w * h } else { 0 });
     for y in 0..h {
         let row = &plane.data[y * plane.stride..];
         // samples scaled to 16 bit
@@ -52,12 +59,13 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
             row[..w * ch].iter().map(|&v| v as u16 * 257).collect()
         };
         for p in px.chunks_exact(ch) {
-            // transparent areas are composited on white, as for PNG/TIFF/JPEG (imgio::to_rgb16)
-            let a = if alpha { p[3] as u32 } else { 65535 };
-            rgb.extend(p[..3].iter().map(|&c| ((c as u32 * a + 65535 * (65535 - a)) / 65535) as u16));
+            rgb.extend_from_slice(&p[..3]);
+            if alpha {
+                a.push(p[3]);
+            }
         }
     }
-    let mut out = Image { w, h, rgb, icc, note };
-    out = source::settle(out, false);
-    Ok(out)
+    // transparent areas go on white paper in linear light, as for PNG and TIFF
+    let alpha = alpha.then(|| source::Alpha { a, premultiplied: img.is_premultiplied_alpha() });
+    source::settle_alpha(Image { w, h, rgb, icc, note }, false, alpha)
 }

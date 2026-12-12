@@ -6,7 +6,13 @@
 //!
 //! `None` as the profile means sRGB with no conversion.
 
-use crate::color::is_rgb;
+fn usable(data: &[u8]) -> bool {
+    use lcms2::{Profile, ProfileClassSignature, Transform, PixelFormat, Intent};
+    let Ok(p) = Profile::new_icc(data) else { return false };
+    p.device_class() == ProfileClassSignature::DisplayClass
+        && p.color_space() == lcms2::ColorSpaceSignature::RgbData
+        && Transform::<[u8; 3], [u8; 3]>::new(&Profile::new_srgb(), PixelFormat::RGB_8, &p, PixelFormat::RGB_8, Intent::RelativeColorimetric).is_ok()
+}
 use std::process::Command;
 
 pub struct Decision {
@@ -22,7 +28,7 @@ pub type Source<'a> = (&'static str, &'a dyn Fn() -> Option<Vec<u8>>);
 pub fn decide(override_icc: Option<Vec<u8>>, compositor: Option<String>, found: &[Source]) -> Decision {
     let d = |icc, why: String| Decision { icc, why };
     if let Some(b) = override_icc {
-        return if is_rgb(&b) {
+        return if usable(&b) {
             d(Some(b), "display.icc override".into())
         } else {
             d(None, "display.icc override is not a valid RGB profile: using sRGB".into())
@@ -34,7 +40,7 @@ pub fn decide(override_icc: Option<Vec<u8>>, compositor: Option<String>, found: 
     let mut broken = vec![];
     for (name, get) in found {
         match get() {
-            Some(b) if is_rgb(&b) => return d(Some(b), format!("monitor profile from {name}")),
+            Some(b) if usable(&b) => return d(Some(b), format!("monitor profile from {name}")),
             Some(_) => broken.push(*name),
             None => {}
         }
@@ -52,12 +58,14 @@ fn run(cmd: &str, args: &[&str]) -> Option<String> {
 /// The only reliable signal is the session environment: `hyprctl monitors -j` does not reliably
 /// report a monitor ICC profile on current Hyprland.
 pub fn hyprland_why(is_hyprland: bool) -> Option<String> {
-    is_hyprland.then(|| "Hyprland manages display color: preview in sRGB".into())
+    is_hyprland.then(|| "Display via Hyprland (sRGB)".into())
 }
 
 /// colord: `Filename:` of the default profile of the first display device (`colormgr`), when colord runs.
 pub fn colord_path(devices: &str, profile: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let id = devices.lines().find_map(|l| l.strip_prefix("Device ID:"))?.trim();
+    let mut ids = devices.lines().filter_map(|l| l.strip_prefix("Device ID:"));
+    let id = ids.next()?.trim();
+    if ids.next().is_some() { return None; } // Do not guess which monitor the window is on.
     profile(id)?.lines().find_map(|l| l.strip_prefix("Filename:")).map(|p| p.trim().to_string())
 }
 
@@ -69,9 +77,13 @@ pub fn parse_xprop(out: &str) -> Option<Vec<u8>> {
 }
 
 /// The real-machine decision. Logs one line to stderr.
-pub fn resolve() -> Option<Vec<u8>> {
+pub fn resolve() -> Decision {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let override_icc = home.and_then(|h| std::fs::read(h.join(".config/printcraft/display.icc")).ok());
+    let override_icc = home.and_then(|h| match std::fs::read(h.join(".config/printcraft/display.icc")) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(Vec::new()),
+    });
     let compositor = hyprland_why(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some());
     let colord = || {
         let p = colord_path(&run("colormgr", &["get-devices-by-kind", "display"])?, |id| run("colormgr", &["device-get-default-profile", id]))?;
@@ -80,7 +92,7 @@ pub fn resolve() -> Option<Vec<u8>> {
     let x11 = || if std::env::var_os("DISPLAY").is_some() { parse_xprop(&run("xprop", &["-root", "-notype", "-len", "4000000", "_ICC_PROFILE"])?) } else { None };
     let d = decide(override_icc, compositor, &[("colord", &colord), ("X11 _ICC_PROFILE", &x11)]);
     eprintln!("printcraft: display color: {}", d.why);
-    d.icc
+    d
 }
 
 #[cfg(test)]
@@ -107,8 +119,8 @@ mod tests {
     }
     #[test]
     fn compositor_managed_means_no_app_conversion() {
-        let d = decide(None, Some("Hyprland manages display color: preview in sRGB".into()), &[("a", &|| Some(srgb()))]);
-        assert!(d.icc.is_none() && d.why == "Hyprland manages display color: preview in sRGB");
+        let d = decide(None, Some("Display via Hyprland (sRGB)".into()), &[("a", &|| Some(srgb()))]);
+        assert!(d.icc.is_none() && d.why == "Display via Hyprland (sRGB)");
     }
     #[test]
     fn hyprland_never_consults_colord() {
@@ -117,7 +129,7 @@ mod tests {
         let d = decide(None, hyprland_why(true), &[("colord", &|| { called.set(true); Some(srgb()) })]);
         assert!(d.icc.is_none(), "decision must be sRGB (None)");
         assert!(!called.get(), "colord source must never be called under Hyprland");
-        assert_eq!(d.why, "Hyprland manages display color: preview in sRGB");
+        assert_eq!(d.why, "Display via Hyprland (sRGB)");
         assert_eq!(hyprland_why(false), None);
     }
     #[test]
@@ -142,6 +154,12 @@ mod tests {
         let d = decide(None, None, &[("colord", &|| Some(b"junk".to_vec()))]);
         assert!(d.icc.is_none() && d.why.contains("invalid profile from colord"));
         assert!(decide(None, None, &[]).icc.is_none());
+    }
+    #[test]
+    fn printer_profile_cannot_be_a_monitor() {
+        let bytes = include_bytes!("../tests/fixtures/Canon_Selphy_CP1200_srgb.icc");
+        assert!(decide(Some(bytes.to_vec()), None, &[]).icc.is_none());
+        assert!(colord_path("Device ID: a\nDevice ID: b", |_| panic!("ambiguous")).is_none());
     }
     #[test]
     fn parsers() {

@@ -3,5 +3,5 @@
 #   git config core.hooksPath scripts/hooks
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-cargo test
+prlimit --core=1:1 -- cargo test --locked
 scripts/check-latency.sh

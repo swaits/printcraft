@@ -9,7 +9,7 @@ use crate::settings::{self, Store};
 use crate::sheet::{self, Border, Size};
 use crate::{canvas, chart, discover, job, profiles, quiet, style};
 use eframe::egui::{self, Align2, Color32, RichText, Sense, Stroke, StrokeKind};
-use lcms2::Intent;
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -24,12 +24,24 @@ pub const PROFILE_EXTENSIONS: &[&str] = &["icc", "ICC", "icm", "ICM"];
 
 type Loaded = (Arc<Image>, Arc<Proxy>, Arc<Display>, PathBuf);
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Proof {
+    #[default]
+    Off,
+    Normal,
+    Paper,
+}
+
+struct Preview {
+    gamut: String,
+    proof: Option<Display>,
+}
+
 enum Msg {
     Printers(Vec<Printer>),
     Caps(String, Result<Caps, String>),
-    Loaded(Result<Loaded, String>),
-    /// Result of a color job: the gamut plan and/or a new display picture (dropped when superseded).
-    Color { seq: u64, plan: Option<Plan>, disp: Option<(Arc<Display>, bool)> },
+    Loaded(u64, Result<Loaded, String>),
+    Color(u64, Result<Preview, String>),
     Printed(Result<(i32, f64), String>, String),
     /// Live wording for the submitted job (id, text).
     JobStatus(i32, String),
@@ -49,10 +61,14 @@ pub struct App {
     rot: u8,
     proxy: Option<Arc<Proxy>>,
     path: Option<PathBuf>,
+    load_gen: u64,
     color_gen: u64,
-    plan_dirty: bool,
-    disp_dirty: bool,
-    shown_proof: bool,
+    color_running: bool,
+    color_layout: Option<(u8, layout::Layout, Proof)>,
+    proof_tex: Option<egui::TextureHandle>,
+    paper_color: Color32,
+    gamut: String,
+    proof_error: Option<String>,
     printers: Vec<Printer>,
     searching: bool,
     usb_hint: Option<String>,
@@ -83,12 +99,17 @@ pub struct App {
     calib_edit: [f64; 4],
     calib_bleed: f64,
     shot_calib: bool,
-    printer_icc: Option<(String, Vec<u8>)>,
+    missing_profile: Option<String>,
+    profile_error: Option<String>,
     plan: Option<Plan>,
-    soft_proof: bool,
-    display_icc: Option<Vec<u8>>,
+    perceptual: bool,
+    proof: Proof,
+    display: crate::display::Decision,
+    settings_error: Option<String>,
+    read_only: bool,
     tex: Option<egui::TextureHandle>,
     busy: Option<String>,
+    printing: bool,
     status: String,
     shot: Option<(String, u32)>,
     usb_seen: usize,
@@ -156,18 +177,23 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, arg: Option<PathBuf>) -> App {
         style::install(&cc.egui_ctx);
         let (tx, rx) = channel();
-        let display_icc = crate::display::resolve();
+        let display = crate::display::resolve();
+        let store_path = settings::default_path();
+        let (store, settings_error) = match Store::try_load(&store_path) {
+            Ok(store) => (store, None),
+            Err(e) => (Store::default(), Some(format!("Settings unreadable. Changes will not be saved. {e}"))),
+        };
         let mut app = App {
-            tx, rx, page_rect: egui::Rect::NOTHING, img: None, rot: 0, proxy: None, path: None, color_gen: 0, plan_dirty: false, disp_dirty: false, shown_proof: false, printers: vec![], searching: false, usb_hint: None, sel: None, caps: None, media_idx: 0,
-            size: Size::Full, whole: false, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], fams: vec![], member: None, profile: None, store: Store::load(&settings::default_path()), store_path: settings::default_path(), prefs_dirty: false, user_picked: false, calib_open: false, calib_edit: [0.0; 4], calib_bleed: settings::Calibration::BLEED_MM, shot_calib: std::env::var_os("PRINTCRAFT_SHOT_CALIB").is_some(), printer_icc: None, plan: None,
-            soft_proof: false, display_icc, tex: None, busy: None, status: String::new(),
+            tx, rx, page_rect: egui::Rect::NOTHING, img: None, rot: 0, proxy: None, path: None, load_gen: 0, color_gen: 0, color_running: false, color_layout: None, proof_tex: None, paper_color: style::PAPER, gamut: String::new(), proof_error: None, printers: vec![], searching: false, usb_hint: None, sel: None, caps: None, media_idx: 0,
+            size: Size::Full, whole: false, per_sheet: None, border: Border::None, marks: None, copies: 1, crop: Crop::default(), profiles: vec![], prof_desc: vec![], fams: vec![], member: None, profile: None, store, store_path, read_only: cfg!(test) || settings_error.is_some(), settings_error, prefs_dirty: false, user_picked: false, calib_open: false, calib_edit: [0.0; 4], calib_bleed: settings::Calibration::BLEED_MM, shot_calib: std::env::var_os("PRINTCRAFT_SHOT_CALIB").is_some(), missing_profile: None, profile_error: None, plan: None, perceptual: false,
+            proof: Proof::Off, display, tex: None, busy: None, printing: false, status: String::new(),
             usb_seen: 0,
             usb_poll: std::time::Instant::now(),
             shot: std::env::var("PRINTCRAFT_SCREENSHOT").ok().map(|p| (p, 0)),
             dnd: crate::wayland_dnd::WaylandDnd::try_start(cc),
         };
         app.rescan_profiles();
-        app.refresh_printers(&cc.egui_ctx);
+        if !cfg!(test) { app.refresh_printers(&cc.egui_ctx); }
         if let Some(p) = arg {
             app.open(&cc.egui_ctx, Some(p));
         }
@@ -177,6 +203,7 @@ impl App {
     /// Offscreen screenshots draw the frame themselves: turn off the window-screenshot path.
     pub fn headless(&mut self) {
         self.shot = None;
+        self.read_only = true;
     }
 
     /// True once the photo (or, in the empty state, the printer) is loaded.
@@ -230,11 +257,14 @@ impl App {
 
     /// Decode on a background thread, build the proxy and its first display picture; `None` asks with a file dialog.
     fn open(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
+        if self.printing { return; }
+        self.load_gen += 1;
+        let seq = self.load_gen;
         self.busy = Some(match &path {
             Some(p) => format!("Opening {}", p.file_name().unwrap_or_default().to_string_lossy()),
             None => "Opening".into(),
         });
-        let (tx, ctx, dicc) = (self.tx.clone(), ctx.clone(), self.display_icc.clone());
+        let (tx, ctx, dicc) = (self.tx.clone(), ctx.clone(), self.display.icc.clone());
         let folder = self.store.last_folder.clone().map(PathBuf::from).filter(|d| d.is_dir());
         std::thread::spawn(move || {
             let dialog = || {
@@ -244,7 +274,7 @@ impl App {
             let path = match path.or_else(dialog) {
                 Some(p) => p,
                 None => {
-                    let _ = tx.send(Msg::Loaded(Err(String::new())));
+                    let _ = tx.send(Msg::Loaded(seq, Err(String::new())));
                     ctx.request_repaint();
                     return;
                 }
@@ -259,7 +289,7 @@ impl App {
                 Ok((Arc::new(i), Arc::new(p), Arc::new(d), path))
             });
             t.done();
-            let _ = tx.send(Msg::Loaded(r));
+            let _ = tx.send(Msg::Loaded(seq, r));
             ctx.request_repaint();
         });
     }
@@ -273,36 +303,38 @@ impl App {
         t.done();
     }
 
-    /// Plan and display picture on a background thread; the old picture stays up until the new one arrives.
-    fn refresh_color(&mut self, ctx: &egui::Context, replan: bool, redisp: bool) {
-        let Some(proxy) = self.proxy.clone() else { return };
-        let proof_now = self.soft_proof && self.printer_icc.is_some();
-        self.plan_dirty |= replan;
-        self.disp_dirty |= redisp || (replan && (proof_now || self.shown_proof));
-        if !self.plan_dirty && !self.disp_dirty {
-            return;
-        }
+    fn invalidate_color(&mut self) {
         self.color_gen += 1;
-        let (seq, do_plan, do_disp) = (self.color_gen, self.plan_dirty, self.disp_dirty);
-        let (icc, dicc, old) = (self.printer_icc.as_ref().map(|(_, d)| d.clone()), self.display_icc.clone(), self.plan.clone());
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        self.color_layout = None;
+        self.proof_tex = None;
+        self.paper_color = style::PAPER;
+        self.proof_error = None;
+        self.gamut.clear();
+    }
+
+    // Coalesce rapid changes into one outstanding transform and one latest request.
+    fn refresh_color(&mut self, ctx: &egui::Context) {
+        let Some(plan) = self.plan.clone().filter(|p| p.printer.is_some()) else { return };
+        let Some(proxy) = self.proxy.clone() else { return };
+        let Some(px) = self.px_sheet(self.dpi()) else { return };
+        let key = (self.rot, px.layout, self.proof);
+        if self.color_layout.as_ref() != Some(&key) {
+            self.invalidate_color();
+            self.color_layout = Some(key.clone());
+        }
+        if self.color_running || !self.gamut.is_empty() || self.proof_error.is_some() { return; }
+        self.color_running = true;
+        let (tx, ctx, seq, display) = (self.tx.clone(), ctx.clone(), self.color_gen, self.display.icc.clone());
         std::thread::spawn(move || {
-            let t = Tm::start("color job");
-            let plan = do_plan.then(|| color::plan(&proxy, icc.as_deref()));
-            t.lap("  plan (gamut check)");
-            let intent = plan.as_ref().or(old.as_ref()).map(|p| p.intent).unwrap_or(Intent::RelativeColorimetric);
-            let proof = proof_now.then(|| icc.as_deref().map(|d| (d, intent))).flatten();
-            let disp = do_disp.then(|| color::render_display(&proxy, dicc.as_deref(), proof).map(|d| (Arc::new(d), proof.is_some())));
-            t.lap("  display picture");
-            t.done();
-            match disp.transpose() {
-                Ok(disp) => {
-                    let _ = tx.send(Msg::Color { seq, plan, disp });
-                }
-                Err(e) => {
-                    let _ = tx.send(Msg::Loaded(Err(e)));
-                }
-            }
+            let (rot, lay, mode) = key;
+            let icc = plan.printer.as_deref().unwrap();
+            let crop = color::proof_crop(&proxy, &plan.image, rot, &lay, mode != Proof::Off);
+            let gamut = match color::clipped_share(&crop, icc) {
+                Ok(share) => format!("{:.1}% of this crop outside gamut", share * 100.0),
+                Err(_) => "Gamut estimate unavailable".to_string(),
+            };
+            let proof = (mode != Proof::Off).then(|| color::proof_display(&crop, display.as_deref(), icc, plan.intent, mode == Proof::Paper)).transpose();
+            let _ = tx.send(Msg::Color(seq, proof.map(|proof| Preview { gamut, proof })));
             ctx.request_repaint();
         });
     }
@@ -326,6 +358,8 @@ impl App {
     fn select_printer(&mut self, ctx: &egui::Context, i: usize, by_hand: bool) {
         self.sel = Some(i);
         self.caps = None;
+        self.plan = None;
+        self.invalidate_color();
         self.media_idx = 0;
         self.calib_open = false;
         let p = self.printers[i].clone();
@@ -368,10 +402,9 @@ impl App {
     fn paper_key(&self, typed: bool) -> Option<String> {
         let m = self.media()?;
         let k = format!("{}x{}", m.w, m.h);
-        let ready = self.caps_ref()?.ready == Some((m.w, m.h));
-        Some(match (typed && ready, self.caps_ref()?.ready_type.as_ref()) {
-            (true, Some(t)) => format!("{k}|{t}"),
-            _ => k,
+        Some(match m.media_type.as_ref().filter(|_| typed) {
+            Some(t) => format!("{k}|{t}"),
+            None => k,
         })
     }
 
@@ -379,15 +412,20 @@ impl App {
     fn apply_profile_for_paper(&mut self, ctx: &egui::Context) {
         let prefs = self.cur_key().and_then(|k| self.store.printers.get(&k)).cloned().unwrap_or_default();
         let remembered = [self.paper_key(true), self.paper_key(false)].into_iter().flatten().find_map(|k| prefs.profiles.get(&k).cloned());
+        self.missing_profile = None;
         let idx = match remembered {
             Some(f) if f.is_empty() => None,
-            Some(f) => self.profiles.iter().position(|(_, p)| p.file_name().is_some_and(|n| n.to_string_lossy() == f)),
+            Some(f) => match profiles::remembered(&self.profiles, &f) {
+                Ok(i) => Some(i),
+                Err(e) => { self.missing_profile = Some(e); None }
+            },
             None => self.sel.and_then(|i| self.printers.get(i)).and_then(|p| match_profile(&self.profiles, p)),
         };
         self.set_profile(ctx, idx, false);
     }
 
     fn set_profile(&mut self, ctx: &egui::Context, idx: Option<usize>, remember: bool) {
+        if remember { self.missing_profile = None; }
         self.profile = idx;
         self.use_member();
         if remember && let (Some(k), Some(pk)) = (self.cur_key(), self.paper_key(true)) {
@@ -395,19 +433,30 @@ impl App {
             self.store.printers.entry(k).or_default().profiles.insert(pk, file);
             self.prefs_dirty = true;
         }
-        self.refresh_color(ctx, true, false);
+        ctx.request_repaint();
     }
 
     /// Load the profile in use: the selected one, or for a family the member made for this photo's color space.
     fn use_member(&mut self) {
         self.member = self.profile.map(|i| profiles::pick(&self.fams, i, self.img.as_ref().and_then(|i| i.icc.as_deref())));
-        self.printer_icc = self.member.and_then(|i| self.profiles.get(i)).and_then(|(n, p)| std::fs::read(p).ok().map(|d| (n.clone(), d))).filter(|(_, d)| color::is_rgb(d));
+        self.invalidate_color();
+        self.plan = None;
+        self.profile_error = self.missing_profile.clone();
+        if self.profile_error.is_some() { return; }
+        if self.member.is_none() { self.proof = Proof::Off; }
+        let (Some(image), Some(media)) = (self.img.clone(), self.media()) else { return };
+        let profile = self.member.map(|i| profiles::read(&self.profiles[i].1)).transpose();
+        match profile.and_then(|icc| Plan::new(image, media, icc, self.perceptual)) {
+            Ok(p) => self.plan = Some(p),
+            Err(e) => self.profile_error = Some(e),
+        }
     }
 
     /// Everything about the sheet except the profile, remembered for this printer.
     fn remember(&mut self) {
         let (Some(k), Some(m)) = (self.cur_key(), self.media().map(|m| format!("{}x{}", m.w, m.h))) else { return };
         let e = self.store.printers.entry(k).or_default();
+        e.perceptual = self.perceptual;
         e.paper = Some(m);
         e.size = Some(self.size.key());
         e.fit = Some(if self.whole { "whole" } else { "fill" }.into());
@@ -425,6 +474,7 @@ impl App {
         let loaded = by_size(c.ready).or(by_size(c.default_size));
         self.media_idx = loaded.or(remembered).or(Some(0)).unwrap_or(0);
         let same = remembered == Some(self.media_idx);
+        self.perceptual = prefs.perceptual;
         self.whole = prefs.fit.as_deref() == Some("whole");
         self.size = prefs.size.as_deref().and_then(Size::from_key).and_then(|k| self.resolve(k)).unwrap_or_else(|| self.default_size());
         self.per_sheet = if same { prefs.per_sheet } else { None };
@@ -505,7 +555,8 @@ impl App {
                         self.apply_caps(ctx);
                     }
                 }
-                Msg::Loaded(r) => {
+                Msg::Loaded(seq, r) => {
+                    if seq != self.load_gen { continue; }
                     self.busy = None;
                     match r {
                         Ok((i, p, d, path)) => {
@@ -519,12 +570,9 @@ impl App {
                             self.path = Some(path);
                             self.rot = 0;
                             self.crop = Crop::default();
-                            self.plan = None;
-                            self.shown_proof = false;
                             self.upload(ctx, &d);
                             self.fix_size();
-                            self.color_gen += 1; // drop jobs for the previous photo
-                            self.refresh_color(ctx, true, false);
+                            ctx.request_repaint();
                             self.status.clear();
                             if let Some(n) = self.img.as_ref().and_then(|i| i.note.clone()).filter(|n| n == crate::source::DAMAGED) {
                                 self.status = n;
@@ -534,17 +582,19 @@ impl App {
                         Err(e) => self.status = e,
                     }
                 }
-                Msg::Color { seq, plan, disp } => {
-                    if seq == self.color_gen {
-                        if let Some(p) = plan {
-                            self.plan = Some(p);
-                            self.plan_dirty = false;
+                Msg::Color(seq, result) => {
+                    self.color_running = false;
+                    if seq != self.color_gen { continue; }
+                    match result {
+                        Ok(preview) => {
+                            self.gamut = preview.gamut;
+                            self.proof_tex = preview.proof.map(|d| {
+                                if let Some([r,g,b]) = d.paper { self.paper_color = Color32::from_rgb(r,g,b); }
+                                let ci = egui::ColorImage::from_rgba_unmultiplied([d.w, d.h], &d.rgba);
+                                ctx.load_texture("proof", ci, egui::TextureOptions::LINEAR)
+                            });
                         }
-                        if let Some((d, proof)) = disp {
-                            self.upload(ctx, &d);
-                            self.shown_proof = proof;
-                            self.disp_dirty = false;
-                        }
+                        Err(e) => self.proof_error = Some(format!("Proof failed. Turn it off or change profile. {e}")),
                     }
                 }
                 Msg::ProfileAdded(r) => match r {
@@ -558,13 +608,14 @@ impl App {
                     Err(e) => self.status = e,
                 },
                 Msg::Printed(r, uri) => {
+                    self.printing = false;
                     self.busy = None;
                     self.status = match r {
                         Ok((id, secs)) => {
                             self.watch_job(ctx, id, uri.clone());
                             if quiet::applies(&uri) { cups::QUIET_WORDS.to_string() } else { format!("Waiting for the printer… (job {id}; prepared in {secs:.1} s)") }
                         }
-                        Err(e) => format!("Print failed: {e}"),
+                        Err(e) => format!("Print: {e}"),
                     };
                 }
                 Msg::JobStatus(id, text) => self.status = format!("{text} (job {id})"),
@@ -639,22 +690,20 @@ impl App {
         Some(job::px_sheet(self.media()?, self.cal().as_ref(), self.dims()?, &self.choices(), dpi))
     }
 
-    fn intent(&self) -> Intent {
-        self.plan.as_ref().map(|p| p.intent).unwrap_or(Intent::RelativeColorimetric)
-    }
-
     fn print(&mut self, ctx: &egui::Context) {
-        let (Some(img), Some(pr), Some(caps), Some(media), Some(px)) =
-            (self.img.clone(), self.sel.and_then(|i| self.printers.get(i)).cloned(), self.caps_ref().cloned(), self.media().cloned(), self.px_sheet(self.dpi()))
+        let (Some(plan), Some(pr), Some(caps), Some(px)) =
+            (self.plan.clone(), self.sel.and_then(|i| self.printers.get(i)).cloned(), self.caps_ref().cloned(), self.px_sheet(self.dpi()))
         else {
             return;
         };
+        if self.media() != Some(&plan.media) { return; }
         let Some(format) = cups::pick_format(&caps) else {
             self.status = "This printer accepts none of PWG raster, URF or JPEG.".into();
             return;
         };
-        let (icc, intent, borderless, copies, dpi, landscape) = (self.printer_icc.as_ref().map(|(_, d)| d.clone()), self.intent(), media.borderless, self.copies, self.dpi() as u32, job::landscape(&px));
+        let (copies, dpi, landscape) = (self.copies, self.dpi() as u32, job::landscape(&px));
         let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
+        self.printing = true;
         self.busy = Some("Preparing print…".into());
         let rot = self.rot;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -662,10 +711,10 @@ impl App {
             let t = Tm::start("print");
             let lay = px.layout.clone();
             let started = std::time::Instant::now();
-            let r = job::render(&img, rot, &px, icc.as_deref(), intent)
+            let r = job::render(&plan, rot, &px)
                 .and_then(|page| {
                     t.lap("  render page (rotate, color, resample, dither, compose)");
-                    let r = job::submit(&page, lay.page_px.0, lay.page_px.1, landscape, dpi, &pr.uri, &caps, &media, borderless, copies, format, &name);
+                    let r = job::submit(&page, lay.page_px.0, lay.page_px.1, landscape, dpi, &pr.uri, &caps, &plan.media, plan.media.borderless, copies, format, &name);
                     t.lap("  encode document and send");
                     r
                 })
@@ -690,7 +739,9 @@ impl App {
         egui::Panel::bottom("printbar").frame(foot).show_separator_line(false).show(ui, |ui| {
             let top = ui.max_rect().top() - 16.0;
             ui.painter().hline(ui.max_rect().x_range(), top + 0.5, Stroke::new(1.0, style::LINE));
-            let ready = self.img.is_some() && self.caps_ref().is_some() && self.media().is_some() && self.busy.is_none() && !self.plan_dirty;
+            let ready = self.plan.is_some() && self.sel.is_some() && self.busy.is_none()
+                && (self.proof == Proof::Off || (self.proof_tex.is_some()
+                    && self.px_sheet(self.dpi()).is_some_and(|p| self.color_layout == Some((self.rot, p.layout, self.proof)))));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let before = self.copies;
@@ -706,7 +757,8 @@ impl App {
             });
             ui.add_space(-2.0);
             // Two lines at most, always the same height, so the footer never moves.
-            let line = self.busy.clone().unwrap_or_else(|| self.status.clone());
+            let line = self.busy.as_ref().or(self.profile_error.as_ref()).or(self.proof_error.as_ref())
+                .or(self.settings_error.as_ref()).unwrap_or(&self.status).clone();
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::hover());
             if !line.is_empty() {
                 let mut job = egui::text::LayoutJob::simple(line.clone(), style::body(12.0), style::LABEL, rect.width() - 14.0);
@@ -761,7 +813,7 @@ impl App {
     }
 
     fn section_photo(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if style::button(ui, egui::vec2(ui.available_width(), 34.0), "Open photo…", style::semibold(13.0), style::FIELD, Some(style::FIELD_LINE), style::FG, Some(style::folder)).clicked() {
+        if ui.add_enabled_ui(!self.printing, |ui| style::button(ui, egui::vec2(ui.available_width(), 34.0), "Open photo…", style::semibold(13.0), style::FIELD, Some(style::FIELD_LINE), style::FG, Some(style::folder))).inner.clicked() {
             self.open(ctx, None);
         }
         ui.add_space(-2.0);
@@ -842,6 +894,7 @@ impl App {
             return;
         };
         let dpi = self.dpi() as u32;
+        self.printing = true;
         self.busy = Some("Preparing the calibration sheet…".into());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -861,7 +914,7 @@ impl App {
             None => e.calibration.remove(&m),
         };
         self.prefs_dirty = true;
-        self.refresh_color(ctx, true, false);
+        ctx.request_repaint();
     }
 
     fn calibration_window(&mut self, ctx: &egui::Context) {
@@ -1067,7 +1120,7 @@ impl App {
     fn section_color(&mut self, ui: &mut egui::Ui) {
         Self::group(ui, "Color", "", style::LABEL);
         let none = "None (standard sRGB)";
-        let sel_name = self.profile.and_then(|i| self.prof_desc.get(i).cloned()).unwrap_or_else(|| none.into());
+        let sel_name = if self.missing_profile.is_some() { "Missing profile".into() } else { self.profile.and_then(|i| self.prof_desc.get(i).cloned()).unwrap_or_else(|| none.into()) };
         let mut pick: Option<Option<usize>> = None;
         let mut add = false;
         style::row(ui, "Profile", |ui| {
@@ -1124,25 +1177,38 @@ impl App {
             None if self.img.is_some() => "Photo: untagged, treated as sRGB".into(),
             None => "Photo: –".into(),
         };
-        let (status, tip) = match &self.plan {
-            Some(p) => (p.reason.clone(), p.detail.clone()),
-            None => ("Open a photo to see the color plan".into(), String::new()),
+        let has = self.plan.as_ref().is_some_and(|p| p.printer.is_some());
+        let (status, col) = if let Some(e) = self.profile_error.as_deref().or(self.proof_error.as_deref()) {
+            (e, style::WARN)
+        } else if self.img.is_none() {
+            ("Open a photo to check color", style::FG2)
+        } else if has {
+            if self.gamut.is_empty() { ("Updating color preview…", style::FG2) } else { (self.gamut.as_str(), style::FG2) }
+        } else if self.media().is_some_and(|m| !m.raw_color_option) {
+            ("Sending sRGB. Printer may adjust color.", style::WARN)
+        } else {
+            ("Standard sRGB", style::FG2)
         };
         ui.add_space(-6.0);
         ui.spacing_mut().item_spacing.y = 2.0;
-        style::note_capped(ui, &status, &tip, style::FG2, 30.0);
+        style::note_capped(ui, status, "Estimated with relative colorimetric and black point compensation. This does not change the intent.", col, 30.0);
         style::note(ui, &format!("{src}{version}"), style::LABEL, 16.0, false);
         ui.spacing_mut().item_spacing.y = style::GAP;
         if self.caps_ref().and_then(cups::pick_format) == Some("image/jpeg") {
             style::note(ui, "This printer only accepts JPEG; sending quality 100.", style::LABEL, 16.0, false);
         }
-        let has = self.printer_icc.is_some();
-        style::row(ui, "Soft proof", |ui| {
-            let r = ui.add_enabled_ui(has, |ui| style::switch(ui, &mut self.soft_proof)).inner;
-            if r.on_hover_text("Preview through the printer profile").on_disabled_hover_text("Choose a printer profile to preview through it").changed() {
-                self.refresh_color(&ui.ctx().clone(), false, true);
-            }
+        ui.add_enabled_ui(has, |ui| {
+            ui.scope(|ui| style::row(ui, "Intent", |ui| {
+                if style::segmented(ui, &mut self.perceptual, &[(false, "Relative"), (true, "Perceptual")]) {
+                    self.prefs_dirty = true;
+                    self.use_member();
+                }
+            })).response.on_hover_text("Relative keeps in-gamut colors with black point compensation. Perceptual can shift tones across the photo.");
+            ui.scope(|ui| style::row(ui, "Soft proof", |ui| {
+                style::segmented(ui, &mut self.proof, &[(Proof::Off, "Off"), (Proof::Normal, "On"), (Proof::Paper, "Paper")]);
+            })).response.on_hover_text("On simulates printer black. Paper also simulates the profile’s paper white.");
         });
+        style::note_capped(ui, &self.display.why, "Display conversion used for this preview", style::LABEL, 30.0);
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
@@ -1168,7 +1234,7 @@ impl App {
         let resp = ui.interact(page, ui.make_persistent_id("page"), Sense::click_and_drag());
         let p = ui.painter_at(avail);
         p.add(egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(90) }.as_shape(page, 1));
-        p.rect_filled(page, 1, style::PAPER);
+        p.rect_filled(page, 1, self.paper_color);
         let to_screen = |x: usize, y: usize, w: usize, h: usize| egui::Rect::from_min_size(page.min + egui::vec2(x as f32, y as f32) * s, egui::vec2(w as f32, h as f32) * s);
         let (px0, py0, pwid, phei) = lay.printable;
         if px0 > 0 || py0 > 0 || pwid < lay.page_px.0 || phei < lay.page_px.1 {
@@ -1181,9 +1247,11 @@ impl App {
         }
         let frames: Vec<egui::Rect> = px.frames.iter().map(|&(x, y, w, h)| to_screen(x, y, w, h)).collect();
         let photo: Vec<egui::Rect> = px.photos.iter().map(|&(x, y, w, h)| to_screen(x, y, w, h)).collect();
-        if let (Some(t), Some((iw, ih))) = (&self.tex, self.dims()) {
+        if let (Some(t), Some((iw, ih))) = (self.proof_tex.as_ref().or(self.tex.as_ref()), self.dims()) {
             // The photo is the cached display picture; crop, zoom and rotation are only texture coordinates.
-            let sr = lay.src;
+            let sr = if self.proof_tex.is_some() {
+                layout::Rect { x: 0.0, y: 0.0, w: iw as f64, h: ih as f64 }
+            } else { lay.src };
             let (u0, v0, u1, v1) = ((sr.x / iw as f64) as f32, (sr.y / ih as f64) as f32, ((sr.x + sr.w) / iw as f64) as f32, ((sr.y + sr.h) / ih as f64) as f32);
             for frame in &photo {
                 let mut mesh = egui::Mesh::with_texture(t.id());
@@ -1260,8 +1328,9 @@ impl App {
             egui::Spinner::new().paint_at(ui, egui::Rect::from_min_size(avail.right_top() + egui::vec2(-32.0, 12.0), egui::vec2(20.0, 20.0)));
             ctx.request_repaint();
         }
-        let rot = egui::Rect::from_center_size(egui::pos2(page.center().x, page.bottom() + 28.0 + style::H / 2.0), egui::vec2(112.0, style::H));
-        let r = ui.scope_builder(egui::UiBuilder::new().max_rect(rot), |ui| style::button(ui, rot.size(), "Rotate 90°", style::body(13.0), Color32::from_black_alpha(46), None, style::FG2, Some(style::rotate))).inner;
+        let narrow = avail.width() < 112.0;
+        let rot = egui::Rect::from_center_size(egui::pos2(page.center().x, page.bottom() + 28.0 + style::H / 2.0), egui::vec2(if narrow { style::H } else { 112.0 }, style::H));
+        let r = ui.scope_builder(egui::UiBuilder::new().max_rect(rot), |ui| style::button(ui, rot.size(), if narrow { "" } else { "Rotate 90°" }, style::body(13.0), Color32::from_black_alpha(46), None, style::FG2, Some(style::rotate))).inner.on_hover_text("Rotate 90°");
         if r.clicked() {
             self.rotate();
         }
@@ -1308,15 +1377,18 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
-        if let Some(f) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())).or_else(|| self.dnd.drain_latest()) {
+        let native_drop = self.dnd.drain_latest();
+        if let Some(f) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())).or(native_drop) {
             self.open(&ctx, Some(f));
         }
         self.screenshot_if_asked(&ctx);
-        self.watch_usb(&ctx);
+        if !cfg!(test) { self.watch_usb(&ctx); }
         if self.prefs_dirty {
             self.prefs_dirty = false;
             self.remember();
-            let _ = self.store.save(&self.store_path);
+            if !self.read_only {
+                self.settings_error = self.store.save(&self.store_path).err().map(|e| format!("Could not save settings. {e}"));
+            }
         }
         if self.shot_calib && self.caps_ref().is_some() && self.media().is_some_and(|m| m.canvas_pt.is_some()) {
             self.shot_calib = false; // developer aid: show the calibration panel in the screenshot
@@ -1326,6 +1398,7 @@ impl eframe::App for App {
         self.calibration_window(&ctx);
         let side = egui::Frame::new().fill(style::SIDE).inner_margin(egui::Margin::symmetric(style::PAD as i8, 0)).stroke(Stroke::new(1.0, style::EDGE));
         egui::Panel::right("sidebar").exact_size(style::SIDEBAR).resizable(false).show_separator_line(false).frame(side).show(ui, |ui| self.sidebar(ui));
+        self.refresh_color(&ctx);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(style::PREVIEW)).show(ui, |ui| self.canvas(ui));
     }
 
@@ -1373,7 +1446,7 @@ mod tests {
         let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let path = std::env::temp_dir().join(format!("pc-last-{}-{uniq}/printers.toml", std::process::id()));
         s.save(&path).unwrap();
-        let back = Store::load(&path);
+        let back = Store::try_load(&path).unwrap();
         assert_eq!(auto_choice(&[pr("Brother", None), selphy], Some(0), false, &back), Some(1));
         assert_eq!(back.last_folder.as_deref(), Some("/photos"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1399,6 +1472,43 @@ mod tests {
     /// The real SELPHY CP1500 queue: a Gutenprint PPD whose papers are canvases larger than the card.
     fn selphy_caps() -> Caps {
         canvas::caps_from_ppd(&String::from_utf8_lossy(include_bytes!("../tests/fixtures/canon_selphy_cp1500_gutenprint.ppd"))).unwrap()
+    }
+
+    #[test]
+    fn stale_open_and_proof_results_cannot_change_a_print() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        (app.tx, app.rx) = channel();
+        app.load_gen = 2;
+        app.color_gen = 2;
+        app.busy = Some("Preparing print…".into());
+        app.printing = true;
+        app.tx.send(Msg::Loaded(1, Err("old".into()))).unwrap();
+        app.tx.send(Msg::Color(1, Err("old".into()))).unwrap();
+        app.pump(&ctx);
+        assert!(app.status.is_empty() && app.proof_error.is_none());
+        app.tx.send(Msg::Color(2, Err("invalid profile".into()))).unwrap();
+        app.pump(&ctx);
+        assert!(app.proof_error.is_some());
+        assert_eq!(app.busy_text(), Some("Preparing print…"));
+        assert!(app.printing);
+    }
+
+    #[test]
+    fn lost_profile_blocks_output_until_an_explicit_choice() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        (app.tx, app.rx) = channel();
+        app.printers = vec![pr("test", None)];
+        app.sel = Some(0);
+        app.caps = Some(Ok(selphy_caps()));
+        app.img = Some(Arc::new(crate::bench::synthetic(10,10)));
+        let key = app.paper_key(false).unwrap();
+        app.store.printers.entry("name:test".into()).or_default().profiles.insert(key, "missing.icc".into());
+        app.apply_profile_for_paper(&ctx);
+        assert!(app.profile_error.is_some() && app.plan.is_none());
+        app.set_profile(&ctx, None, true);
+        assert!(app.profile_error.is_none() && app.plan.unwrap().printer.is_none());
     }
 
     /// Runs the real UI for a few frames in a window of `win` points. Returns where the paper was drawn and the

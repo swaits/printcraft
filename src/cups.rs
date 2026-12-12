@@ -51,7 +51,7 @@ pub struct Media {
     pub canvas_pt: Option<(f64, f64)>,
     /// Driver queue only: the PPD offers the StpBorderless switch.
     pub borderless_option: bool,
-    /// Driver queue only: the PPD offers Gutenprint's StpColorCorrection and StpLegacyDyesubGamma, so PrintCraft can switch the driver's own color handling off.
+    /// Driver queue only: the PPD offers StpColorCorrection=Raw, StpLegacyDyesubGamma=False and ColorModel=RGB, so PrintCraft can switch the driver's own color handling off.
     pub raw_color_option: bool,
 }
 
@@ -81,6 +81,8 @@ pub struct Caps {
     pub ready: Option<(i32, i32)>,
     pub default_size: Option<(i32, i32)>,
     pub ready_type: Option<String>,
+    /// media-source of the same loaded-paper record as `ready_type`.
+    pub ready_source: Option<String>,
 }
 
 fn all(v: &IppValue) -> Vec<&IppValue> {
@@ -127,22 +129,45 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
     let default_margin: [i32; 4] = std::array::from_fn(|i| tm[i].iter().copied().filter(|&v| v > 0).min().unwrap_or(0));
     // Names the printer lists for sizes (a CUPS queue's media-col-database often has sizes without names).
     let named: Vec<(String, i32, i32)> = list("media-supported").into_iter().filter_map(|n| crate::paper::parse(&n).map(|p| (n, p.w.min(p.h), p.w.max(p.h)))).collect();
+    let size_of = |n: &str| crate::paper::parse(n).map(|p| (p.w.min(p.h), p.w.max(p.h)));
+    // The loaded paper: size, type and source all from one media-col-ready record, never mixed across records.
+    let ready_col = get(a, "media-col-ready").and_then(|v| {
+        all(v).into_iter().find_map(|col| {
+            let IppValue::Collection(m) = col else { return None };
+            let dim = member(m, "media-size").and_then(|v| if let IppValue::Collection(sz) = v { Some(sz) } else { None }).and_then(|sz| {
+                let d = |n: &str| member(sz, n).and_then(|v| ints(v).first().copied());
+                d("x-dimension").zip(d("y-dimension")).map(|(x, y)| (x.min(y), x.max(y)))
+            });
+            let size = member(m, "media-size-name").and_then(|v| strs(v).first().and_then(|n| size_of(n))).or(dim)?;
+            let s = |n: &str| member(m, n).and_then(|v| strs(v).into_iter().next());
+            Some((size, s("media-type"), s("media-source")))
+        })
+    });
+    match ready_col {
+        Some((size, t, src)) => (c.ready, c.ready_type, c.ready_source) = (Some(size), t, src),
+        None => c.ready = list("media-ready").iter().find_map(|n| size_of(n)),
+    }
+    // Never combine a tray and paper type with another record's borderless capability.
     let mut by_size: Vec<Media> = Vec::new();
     let add = |by_size: &mut Vec<Media>, name: String, w: i32, h: i32, borderless: bool, margins: Option<[i32; 4]>, st: (Option<String>, Option<String>)| {
         if crate::paper::hidden(&name) {
             return;
         }
         let (w, h) = if w > h { (h, w) } else { (w, h) };
-        match by_size.iter_mut().find(|m| m.w == w && m.h == h) {
-            Some(m) => {
-                m.borderless |= borderless;
-                m.source = m.source.take().or(st.0);
-                m.media_type = m.media_type.take().or(st.1);
-                if let Some(mg) = margins.filter(|mg| mg.iter().any(|&v| v > 0)) {
-                    m.margins = mg;
-                }
-            }
-            None => by_size.push(Media { label: crate::paper::label(&name, w, h), name, w, h, borderless, margins: margins.unwrap_or(default_margin), source: st.0, media_type: st.1, canvas_pt: None, borderless_option: false, raw_color_option: false }),
+        let candidate = Media { label: crate::paper::label(&name, w, h), name, w, h, borderless, margins: margins.unwrap_or(default_margin), source: st.0, media_type: st.1, canvas_pt: None, borderless_option: false, raw_color_option: false };
+        let Some(m) = by_size.iter_mut().find(|m| m.w == w && m.h == h) else {
+            by_size.push(candidate);
+            return;
+        };
+        if m.source == candidate.source && m.media_type == candidate.media_type {
+            m.borderless |= borderless;
+            if let Some(mg) = margins.filter(|mg| mg.iter().any(|&v| v > 0)) { m.margins = mg; }
+        } else if c.ready == Some((w, h)) {
+            let score = |r: &Media| {
+                let same_type = c.ready_type.is_none() || r.media_type == c.ready_type;
+                (same_type, same_type && c.ready_source.is_some() && r.source == c.ready_source)
+            };
+            if score(&candidate) > score(m) { *m = candidate; }
         }
     };
     if let Some(db) = get(a, "media-col-database") {
@@ -171,11 +196,6 @@ pub fn parse_caps(a: &IppAttributes) -> Caps {
         }
     }
     c.media = by_size;
-    let size_of = |n: &str| crate::paper::parse(n).map(|p| (p.w.min(p.h), p.w.max(p.h)));
-    c.ready = list("media-ready").iter().find_map(|n| size_of(n)).or_else(|| {
-        get(a, "media-col-ready").and_then(|v| all(v).into_iter().find_map(|col| if let IppValue::Collection(m) = col { member(m, "media-size-name").and_then(|v| strs(v).first().and_then(|n| size_of(n))) } else { None }))
-    });
-    c.ready_type = get(a, "media-col-ready").and_then(|v| all(v).into_iter().find_map(|col| if let IppValue::Collection(m) = col { member(m, "media-type").and_then(|v| strs(v).into_iter().next()) } else { None }));
     c.default_size = list("media-default").iter().find_map(|n| size_of(n));
     for v in get(a, "printer-resolution-supported").map(all).unwrap_or_default() {
         if let IppValue::Resolution { cross_feed, units: 3, .. } = v {
@@ -374,6 +394,8 @@ fn canvas_job_attributes(j: &Job, mut v: Vec<IppAttribute>) -> Result<Vec<IppAtt
         // PrintCraft does the color management; the driver must pass the pixels through (measured: planes = 255 - RGB), whatever the queue's default is.
         v.push(attr("StpColorCorrection", IppValue::new_name_without_language("Raw").map_err(|e| e.to_string())?)?);
         v.push(attr("StpLegacyDyesubGamma", IppValue::new_name_without_language("False").map_err(|e| e.to_string())?)?);
+        // all three channels, even when the queue's default color model is grayscale
+        v.push(attr("ColorModel", IppValue::new_name_without_language("RGB").map_err(|e| e.to_string())?)?);
     }
     v.push(attr("print-scaling", kw("none")?)?);
     Ok(v)
@@ -400,6 +422,7 @@ pub fn describe_request(j: &Job, attrs: &[IppAttribute]) -> String {
     ] {
         out += &format!("  {n} = {v}\n");
     }
+    if j.media.raw_color_option { out += "  ipp-attribute-fidelity = true\n"; }
     out += "job template attributes:\n";
     for a in attrs {
         out += &format!("  {} = {}\n", a.name(), show(a.value()));
@@ -426,22 +449,40 @@ pub fn print_with(j: Job, quiet: Option<Duration>) -> Result<i32, String> {
         .document_format(j.format)
         .job_title(j.name)
         .user_name(login_name())
-        .attributes(attrs)
+        .attributes(attrs.clone())
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = send(uri_s, Duration::from_secs(120), op)?;
+    let mut req = op.into_ipp_request();
+    if j.media.raw_color_option {
+        req.attributes_mut().add(DelimiterTag::OperationAttributes, attr("ipp-attribute-fidelity", IppValue::new_boolean(true))?);
+    }
+    let resp = send(uri_s, Duration::from_secs(120), req)?;
     let st = resp.header().status_code();
     if !st.is_success() {
         return Err(format!("printer refused the job: {st:?}"));
     }
+    let id = resp.attributes().groups_of(DelimiterTag::JobAttributes).find_map(|g| g.get("job-id")).and_then(|a| a.value().as_integer().copied());
     if let Some(q) = quiet {
         crate::quiet::start(uri_s, q);
     }
-    resp.attributes()
-        .groups_of(DelimiterTag::JobAttributes)
-        .find_map(|g| g.get("job-id"))
-        .and_then(|a| a.value().as_integer().copied())
-        .ok_or_else(|| "no job id returned".into())
+    if st == ipp::model::StatusCode::SuccessfulOkIgnoredOrSubstitutedAttributes {
+        let changed = substituted(&resp, &attrs);
+        let what = if changed.is_empty() { "settings".into() } else { changed.join(", ") };
+        return Err(format!("Printer accepted the job but changed {what}. Check it before retrying."));
+    }
+    id.ok_or_else(|| "no job id returned".into())
+}
+
+/// Names of the job attributes sent that the printer reports as ignored or substituted (status 0x0001 and its
+/// unsupported-attributes group).
+pub fn substituted(resp: &IppRequestResponse, sent: &[IppAttribute]) -> Vec<String> {
+    if resp.header().status_code() != ipp::model::StatusCode::SuccessfulOkIgnoredOrSubstitutedAttributes {
+        return vec![];
+    }
+    let mut out: Vec<String> = resp.attributes().groups_of(DelimiterTag::UnsupportedAttributes).flat_map(|g| g.attributes().iter().map(|a| a.name().to_string())).filter(|n| sent.iter().any(|a| a.name().as_str() == n.as_str())).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The one request that ends a quiet period: printer-state (3 idle, 4 processing, 5 stopped).
@@ -454,6 +495,7 @@ pub fn printer_state(printer_uri: &str) -> Result<i32, String> {
     get(resp.attributes(), "printer-state").and_then(|v| ints(v).first().copied()).ok_or_else(|| "no printer-state".into())
 }
 
+pub const QUIET_DONE: &str = "Printer idle. Check the print.";
 pub const QUIET_WORDS: &str = "Printing\u{2026} (the printer is left alone while it prints)";
 
 /// After `print` on a quiet printer: say so, send nothing until the quiet period is over, then one request to see
@@ -468,7 +510,8 @@ pub fn confirm_quiet_with(printer_uri: &str, recheck: Duration, mut report: impl
     for n in 0..=crate::quiet::RECHECKS {
         crate::quiet::wait(printer_uri);
         match printer_state(printer_uri) {
-            Ok(3) => return report("Printed".into()),
+            // An idle printer says nothing about whether this job printed well: say only what is known.
+            Ok(3) => return report(QUIET_DONE.into()),
             Ok(4) if n < crate::quiet::RECHECKS => {
                 crate::quiet::start(printer_uri, recheck);
                 report(QUIET_WORDS.into());

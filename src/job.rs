@@ -89,14 +89,14 @@ pub fn landscape(px: &crate::sheet::PxSheet) -> bool {
 
 /// Render the page the Print button sends: the photo turned `rot` quarter turns, color converted, resampled and
 /// composed into every cell (RGB8 at `px.layout.page_px`, still in the layout's orientation).
-pub fn render(img: &crate::imgio::Image, rot: u8, px: &crate::sheet::PxSheet, icc: Option<&[u8]>, intent: lcms2::Intent) -> Result<Vec<u8>, String> {
+pub fn render(plan: &crate::color::Plan, rot: u8, px: &crate::sheet::PxSheet) -> Result<Vec<u8>, String> {
     let mut turned;
-    let mut img = img;
+    let mut img = plan.image.as_ref();
     for _ in 0..rot {
         turned = img.rotate_cw();
         img = &turned;
     }
-    let mut page = crate::color::render_page(img, &px.layout, icc, intent)?;
+    let mut page = crate::color::render_page(img, &px.layout, plan.printer.as_deref(), plan.intent)?;
     crate::sheet::compose(&mut page, px);
     Ok(page)
 }
@@ -144,17 +144,18 @@ pub fn restore(caps: &crate::cups::Caps, prefs: &crate::settings::PrinterPrefs, 
 
 /// Run the Print button's pipeline for `img` on the printer at `uri` with `caps`, settings `prefs` and the printer
 /// profile `icc`, without sending anything.
-pub fn dry_run(img: &crate::imgio::Image, uri: &str, caps: &crate::cups::Caps, prefs: &crate::settings::PrinterPrefs, icc: Option<&[u8]>, size: Option<&str>, name: &str) -> Result<DryRun, String> {
+pub fn dry_run(img: crate::imgio::Image, uri: &str, caps: &crate::cups::Caps, prefs: &crate::settings::PrinterPrefs, icc: Option<&[u8]>, size: Option<&str>, name: &str) -> Result<DryRun, String> {
     let dims = (img.w, img.h);
     let (idx, c) = restore(caps, prefs, dims, size)?;
     let media = &caps.media[idx];
     let cal = media.canvas_pt.and_then(|_| prefs.calibration.get(&format!("{}x{}", media.w, media.h)));
     let format = crate::cups::pick_format(caps).ok_or("the printer accepts none of PWG raster, URF or JPEG")?;
     let dpi = crate::cups::pick_dpi(caps);
-    let intent = crate::color::plan(&crate::color::Proxy::new(img)?, icc).intent;
+    let plan = crate::color::Plan::new(img.into(), media, icc.map(Vec::from), prefs.perceptual)?;
+    let intent = plan.intent;
     let px = px_sheet(media, cal, dims, &c, dpi as f64);
     let land = landscape(&px);
-    let page = render(img, 0, &px, icc, intent)?;
+    let page = render(&plan, 0, &px)?;
     let (pw, ph) = px.layout.page_px;
     let data = make_document(&page, pw, ph, land, dpi, media, format)?;
     let (raster, w, h) = device_page(&page, pw, ph, land);
@@ -181,7 +182,7 @@ pub fn dry_run_cli(photo: &str, printer: &str, out: &str, size: Option<&str>) ->
     let img = crate::imgio::load(std::path::Path::new(photo))?;
     let uri = crate::chart::normalize_uri(printer);
     let caps = crate::cups::get_caps(&uri)?;
-    let store = crate::settings::Store::load(&crate::settings::default_path());
+    let store = crate::settings::Store::try_load(&crate::settings::default_path())?;
     let queue = crate::canvas::queue_name(&uri).unwrap_or(printer).to_string();
     let found = crate::cups::list_cups_queues().ok().and_then(|l| l.into_iter().find(|p| p.name == queue || p.uri == uri));
     let keys = [found.as_ref().map(|p| crate::settings::printer_key(p.uuid.as_deref(), &p.name)), Some(crate::settings::printer_key(None, &queue))];
@@ -190,19 +191,19 @@ pub fn dry_run_cli(photo: &str, printer: &str, out: &str, size: Option<&str>) ->
     let (idx, _) = restore(&caps, &prefs, (img.w, img.h), size)?;
     let m = &caps.media[idx];
     let pk = format!("{}x{}", m.w, m.h);
-    let typed = caps.ready_type.as_ref().filter(|_| caps.ready == Some((m.w, m.h))).map(|t| format!("{pk}|{t}"));
+    let typed = m.media_type.as_ref().map(|t| format!("{pk}|{t}"));
     let profiles = crate::app::scan_profiles(&crate::app::profile_dir());
     let (_, fams) = crate::profiles::describe_all(&profiles);
     let chosen = match [typed, Some(pk)].into_iter().flatten().find_map(|k| prefs.profiles.get(&k).cloned()) {
         Some(f) if f.is_empty() => None,
-        Some(f) => profiles.iter().position(|(_, p)| p.file_name().is_some_and(|n| n.to_string_lossy() == f)),
+        Some(f) => Some(crate::profiles::remembered(&profiles, &f)?),
         None => found.as_ref().and_then(|p| crate::app::match_profile(&profiles, p)),
     };
     // a family: the member made for this photo's color space
     let file = chosen.map(|i| profiles[crate::profiles::pick(&fams, i, img.icc.as_deref())].1.clone());
-    let icc = file.as_ref().and_then(|f| std::fs::read(f).ok()).filter(|d| crate::color::is_rgb(d));
+    let icc = file.as_deref().map(crate::profiles::read).transpose()?;
     let name = std::path::Path::new(photo).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
-    let d = dry_run(&img, &uri, &caps, &prefs, icc.as_deref(), size, &name)?;
+    let d = dry_run(img, &uri, &caps, &prefs, icc.as_deref(), size, &name)?;
     crate::chart::write_png(std::path::Path::new(out), &d.raster, d.w, d.h, crate::cups::pick_dpi(&caps))?;
     println!("DRY RUN, nothing sent to {uri}\nprofile: {}\n{}\nwrote {out}", file.map(|f| f.display().to_string()).unwrap_or_else(|| "none".into()), d.report);
     Ok(())

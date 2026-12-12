@@ -96,9 +96,9 @@ pub fn run(path: &Path) {
     let img = t("load (decode)", || imgio::load(path).unwrap());
     let proxy = t("proxy build (lcms + resample)", || color::Proxy::new(&img).unwrap());
     let printer = color::rgb_profile_bytes(REC709, Curve::Gamma(2.2)).unwrap();
-    let plan = t("plan (gamut check, background)", || color::plan(&proxy, Some(&printer)));
+    t("gamut check", || color::clipped_share(&proxy, &printer).unwrap());
     let disp = t("display picture (first preview)", || color::render_display(&proxy, None, None).unwrap());
-    t("display picture, soft proof (background)", || color::render_display(&proxy, None, Some((printer.as_slice(), plan.intent))).unwrap());
+    t("display picture, soft proof (background)", || color::render_display(&proxy, None, Some((printer.as_slice(), lcms2::Intent::RelativeColorimetric))).unwrap());
     t("texture bytes -> egui ColorImage (upload)", || eframe::egui::ColorImage::from_rgba_unmultiplied([disp.w, disp.h], &disp.rgba));
     // Per-frame work of the app: layout maths for the preview page and the UV rectangle.
     let frame = |fit: Fit, crop: Crop| {
@@ -112,6 +112,6 @@ pub fn run(path: &Path) {
     t("rotate (crop state + UV only)", || Crop { zoom: 2.0, cx: 1.0 - 0.5, cy: 0.4 });
     let lay = layout::layout(&params(&img, Fit::Fill, Crop::default()));
     t("print: rotate full image (when rotated)", || img.rotate_cw());
-    let page = t("print: render page 1800x1200", || color::render_page(&img, &lay, Some(&printer), plan.intent).unwrap());
+    let page = t("print: render page 1800x1200", || color::render_page(&img, &lay, Some(&printer), lcms2::Intent::RelativeColorimetric).unwrap());
     println!("page bytes {}", page.len());
 }

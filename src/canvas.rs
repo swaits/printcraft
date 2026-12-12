@@ -42,9 +42,15 @@ pub fn has_borderless_option(ppd: &str) -> bool {
     ppd.lines().any(|l| l.starts_with("*OpenUI *StpBorderless"))
 }
 
-/// Whether the PPD offers the Gutenprint switches that turn its color handling off.
+/// Whether the PPD offers every value PrintCraft sends to turn the driver's color handling off: StpColorCorrection Raw,
+/// StpLegacyDyesubGamma False and ColorModel RGB (an option merely named is not enough).
 pub fn has_raw_color_options(ppd: &str) -> bool {
-    ["*OpenUI *StpColorCorrection", "*OpenUI *StpLegacyDyesubGamma"].iter().all(|o| ppd.lines().any(|l| l.starts_with(o)))
+    ["StpColorCorrection Raw", "StpLegacyDyesubGamma False", "ColorModel RGB"].iter().all(|o| {
+        let (opt, val) = o.split_once(' ').unwrap();
+        let open = format!("*OpenUI *{opt}");
+        ppd.lines().any(|l| l.starts_with(&open))
+            && ppd.lines().any(|l| l.strip_prefix('*').and_then(|l| l.strip_prefix(opt)).and_then(|l| l.strip_prefix(' ')).is_some_and(|l| l.split(['/', ':']).next().map(str::trim) == Some(val)))
+    })
 }
 
 /// Print resolution of the PPD's default `*Resolution`, in dpi (300 when it says nothing).

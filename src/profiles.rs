@@ -16,7 +16,22 @@ pub fn validate(data: &[u8]) -> Result<(), String> {
     if !color::usable_destination(data) {
         return Err("That profile cannot be used for printing: PrintCraft cannot convert photo colors into it. Pick the profile made for your printer and paper.".into());
     }
+    let display = Profile::new_srgb();
+    for intent in [lcms2::Intent::RelativeColorimetric, lcms2::Intent::AbsoluteColorimetric] {
+        lcms2::Transform::<[u8; 3], [u8; 3]>::new(&p, lcms2::PixelFormat::RGB_8, &display, lcms2::PixelFormat::RGB_8, intent)
+            .map_err(|_| "This printer profile cannot be used for soft proofing. Choose a profile with measured printer colors.".to_string())?;
+    }
     Ok(())
+}
+
+/// Never interpret a lost profile as the user's explicit choice of standard sRGB.
+pub fn read(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|_| format!("Cannot read {}. Choose a profile or standard sRGB.", path.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+pub fn remembered(list: &[(String, PathBuf)], file: &str) -> Result<usize, String> {
+    list.iter().position(|(_, p)| p.file_name().is_some_and(|n| n.to_string_lossy() == file))
+        .ok_or_else(|| format!("Missing profile {file}. Choose a profile or standard sRGB."))
 }
 
 /// Name shown to the user: the profile's own description, else its file name.
