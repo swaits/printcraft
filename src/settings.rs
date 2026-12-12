@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct PrinterPrefs {
@@ -14,6 +16,9 @@ pub struct PrinterPrefs {
     pub per_sheet: Option<usize>,
     pub border: Option<String>,
     pub marks: Option<bool>,
+    /// Use perceptual rendering intent instead of automatic selection.
+    #[serde(default)]
+    pub perceptual: bool,
     /// Profile file name per paper ("<w>x<h>" or "<w>x<h>|<media-type>"); empty means none.
     #[serde(default)]
     pub profiles: BTreeMap<String, String>,
@@ -91,16 +96,54 @@ pub fn printer_key(uuid: Option<&str>, name: &str) -> String {
 }
 
 impl Store {
-    pub fn load(path: &Path) -> Store {
-        std::fs::read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+    pub fn try_load(path: &Path) -> Result<Self, String> {
+        let s = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))
     }
+
+    pub fn load(path: &Path) -> Store {
+        Self::try_load(path).unwrap_or_default()
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(d) = path.parent() {
+        struct TmpCleanup(Option<PathBuf>);
+        impl Drop for TmpCleanup {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+        let Some(file_name) = path.file_name() else {
+            return Err(format!("invalid settings path: {}", path.display()));
+        };
+        let content = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, toml::to_string_pretty(self).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        let pid = std::process::id();
+        let (tmp, mut file) = loop {
+            let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_file_name(format!(".{}.{pid}.{seq}.tmp", file_name.to_string_lossy()));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(f) => break (tmp, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        let mut guard = TmpCleanup(Some(tmp.clone()));
+        file.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        guard.0 = None;
+        Ok(())
     }
 }
 
@@ -108,31 +151,113 @@ impl Store {
 mod tests {
     use super::*;
 
+    fn temp_dir(label: &str) -> PathBuf {
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("pc-settings-{label}-{}-{uniq}-{seq}", std::process::id()))
+    }
+
     #[test]
     fn settings_round_trip() {
         let mut s = Store { last_printer: Some("743d2710-2b6c-4fbe-8a04-5003cff637ba".into()), last_printer_name: Some("Canon_SELPHY_CP1500".into()), last_folder: Some("/home/x/Pictures/Trip 1".into()), ..Default::default() };
-        let mut p = PrinterPrefs { paper: Some("10000x14800".into()), size: Some("2.5x3.5".into()), fit: Some("whole".into()), per_sheet: Some(2), border: Some("thin".into()), marks: Some(false), ..Default::default() };
+        let mut p = PrinterPrefs { paper: Some("10000x14800".into()), size: Some("2.5x3.5".into()), fit: Some("whole".into()), per_sheet: Some(2), border: Some("thin".into()), marks: Some(false), perceptual: true, ..Default::default() };
         p.profiles.insert("10000x14800|glossy".into(), "selphy.icc".into());
         p.profiles.insert("21000x29700".into(), String::new());
         p.calibration.insert("10000x14800".into(), Calibration::new([1.0, -0.5, 0.5, 9.0], 0.5, "2026-11-30".into()));
         s.printers.insert(printer_key(Some("urn:uuid:743D2710-2B6C-4FBE-8A04-5003CFF637BA"), "Selphy"), p);
         s.printers.insert(printer_key(None, "Kitchen: HP"), PrinterPrefs::default());
-        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("pc-settings-{}-{uniq}/printers.toml", std::process::id()));
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("printers.toml");
         s.save(&path).unwrap();
+        assert_eq!(Store::try_load(&path), Ok(s.clone()));
         assert_eq!(Store::load(&path), s);
         assert!(s.printers.contains_key("743d2710-2b6c-4fbe-8a04-5003cff637ba"), "uuid key normalised");
-        assert_eq!(Store::load(&path.with_extension("nope")), Store::default());
         let back = Store::load(&path);
         assert_eq!((back.last_printer_name.as_deref(), back.last_folder.as_deref()), (Some("Canon_SELPHY_CP1500"), Some("/home/x/Pictures/Trip 1")));
+        assert!(back.printers["743d2710-2b6c-4fbe-8a04-5003cff637ba"].perceptual);
+        assert!(!back.printers["name:Kitchen: HP"].perceptual);
         assert_eq!(back.printers["743d2710-2b6c-4fbe-8a04-5003cff637ba"].calibration["10000x14800"].readings(), [1.0, -0.5, 0.5, 3.0], "clamped to the edge's range");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(entries.len(), 1, "no temporary files left after save");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn old_files_without_the_new_fields_still_load() {
         let s: Store = toml::from_str("last_printer = \"x\"\n[printers.x]\npaper = \"10000x14800\"\n").unwrap();
-        assert_eq!((s.last_folder, s.last_printer_name, s.printers["x"].calibration.len()), (None, None, 0));
+        assert_eq!((s.last_folder, s.last_printer_name, s.printers["x"].calibration.len(), s.printers["x"].perceptual), (None, None, 0, false));
+    }
+
+    #[test]
+    fn missing_path_loads_default_without_creating_file() {
+        let dir = temp_dir("missing");
+        let missing = dir.join("nope.toml");
+        assert_eq!(Store::try_load(&missing), Ok(Store::default()));
+        assert_eq!(Store::load(&missing), Store::default());
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn malformed_file_errors_and_is_preserved() {
+        let dir = temp_dir("malformed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("printers.toml");
+        let invalid = "last_printer = [unclosed\n";
+        std::fs::write(&path, invalid).unwrap();
+
+        let err = Store::try_load(&path).unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid, "try_load must preserve invalid file");
+
+        assert_eq!(Store::load(&path), Store::default());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid, "load wrapper must preserve invalid file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_file_path_errors_on_try_load() {
+        let dir = temp_dir("dir-load");
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = Store::try_load(&dir).unwrap_err();
+        assert!(!err.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_cleans_up_unique_tmp_and_preserves_target() {
+        let dir = temp_dir("failed-save");
+        let target_dir = dir.join("printers.toml");
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let err = Store::default().save(&target_dir).unwrap_err();
+        assert!(!err.is_empty());
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("printers.toml")], "unique tmp file must be cleaned up on failed save");
+        assert!(target_dir.is_dir());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_saves_use_unique_tmp_files() {
+        let dir = temp_dir("concurrent");
+        let path = dir.join("printers.toml");
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    let s = Store { last_printer: Some(format!("p-{i}")), ..Default::default() };
+                    s.save(path).unwrap();
+                });
+            }
+        });
+        let loaded = Store::try_load(&path).unwrap();
+        assert!(loaded.last_printer.as_deref().is_some_and(|p| p.starts_with("p-")));
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("printers.toml")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
